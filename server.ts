@@ -998,6 +998,17 @@ async function startServer() {
       return;
     }
 
+    if (action === 'getSharedState') {
+      const publicState = buildPublicState(db, isAdminRequest(req), playerId);
+      res.json({
+        myRanking: Array.isArray(publicState.rankings) ? publicState.rankings[0] || null : null,
+        games: publicState.games,
+        announcements: publicState.announcements,
+        registeredCount: publicState.stats.registered_teams,
+      });
+      return;
+    }
+
     if (
       action === 'adminCreateGame' ||
       action === 'adminSetGameStatus' ||

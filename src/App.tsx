@@ -15,8 +15,10 @@ import {
   Clock3,
   Code2,
   Compass,
+  Copy,
   CreditCard,
   Database,
+  ExternalLink,
   Eye,
   FileText,
   Fingerprint,
@@ -56,6 +58,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import type { User } from '@supabase/supabase-js';
+import jsQR from 'jsqr';
 import * as XLSX from 'xlsx';
 import heroForensicDeskImg from './assets/images/hero_cybersec_circuit_1795336448818.jpg';
 import authCampusArchiveImg from './assets/images/cybersec_light_canvas_1795336276523.jpg';
@@ -171,7 +174,7 @@ function evidenceIconForType(type: string) {
   if (upper.includes('AUDIO')) return Headphones;
   if (upper.includes('QR')) return QrCode;
   if (upper.includes('KEY')) return KeyRound;
-  if (upper.includes('OSINT')) return Globe2;
+  if (upper.includes('OSINT') || upper.includes('URL')) return Globe2;
   if (upper.includes('CHAT')) return MessageSquare;
   if (
     upper.includes('APP') ||
@@ -186,6 +189,250 @@ function evidenceIconForType(type: string) {
     return Terminal;
   }
   return ClipboardList;
+}
+
+const qrDecodeCache = new Map<string, string | null>();
+const qrDecodePending = new Map<string, Promise<string | null>>();
+
+function normalizeQrTargetUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/\S*)?$/i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return null;
+}
+
+async function decodeQrFromImageSrc(src: string): Promise<string | null> {
+  if (qrDecodeCache.has(src)) {
+    return qrDecodeCache.get(src) ?? null;
+  }
+  const existing = qrDecodePending.get(src);
+  if (existing) return existing;
+
+  const task = new Promise<string | null>((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = async () => {
+      try {
+        const naturalW = img.naturalWidth || img.width;
+        const naturalH = img.naturalHeight || img.height;
+        if (!naturalW || !naturalH) {
+          qrDecodeCache.set(src, null);
+          resolve(null);
+          return;
+        }
+        const maxDim = 960;
+        const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
+        const width = Math.max(1, Math.round(naturalW * scale));
+        const height = Math.max(1, Math.round(naturalH * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+          const imgData = ctx.getImageData(0, 0, width, height);
+          const decoded = jsQR(imgData.data, width, height, {
+            inversionAttempts: 'attemptBoth',
+          });
+          if (decoded?.data) {
+            const payload = decoded.data.trim();
+            qrDecodeCache.set(src, payload);
+            resolve(payload);
+            return;
+          }
+        }
+        const Detector = (
+          window as unknown as {
+            BarcodeDetector?: new (opts?: { formats?: string[] }) => {
+              detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
+            };
+          }
+        ).BarcodeDetector;
+        if (Detector) {
+          const detector = new Detector({ formats: ['qr_code'] });
+          const results = await detector.detect(img);
+          const rawValue = results.find((entry) => entry.rawValue)?.rawValue?.trim();
+          if (rawValue) {
+            qrDecodeCache.set(src, rawValue);
+            resolve(rawValue);
+            return;
+          }
+        }
+      } catch {
+        // Ignore decode errors on non-QR evidence photos.
+      }
+      qrDecodeCache.set(src, null);
+      resolve(null);
+    };
+    img.onerror = () => {
+      qrDecodeCache.set(src, null);
+      resolve(null);
+    };
+    img.src = src;
+  }).finally(() => {
+    qrDecodePending.delete(src);
+  });
+
+  qrDecodePending.set(src, task);
+  return task;
+}
+
+function useResolvedEvidenceLink(
+  imageSrc?: string,
+  explicitQrUrl?: string,
+  explicitExternalUrl?: string
+) {
+  const [decodedQr, setDecodedQr] = useState<string | null>(() =>
+    imageSrc && qrDecodeCache.has(imageSrc) ? qrDecodeCache.get(imageSrc) ?? null : null
+  );
+
+  useEffect(() => {
+    if (!imageSrc) {
+      setDecodedQr(null);
+      return undefined;
+    }
+    let cancelled = false;
+    void decodeQrFromImageSrc(imageSrc).then((value) => {
+      if (!cancelled) {
+        setDecodedQr(value);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [imageSrc]);
+
+  const rawPayload = decodedQr || explicitQrUrl || explicitExternalUrl || '';
+  const targetUrl =
+    normalizeQrTargetUrl(decodedQr) ||
+    normalizeQrTargetUrl(explicitQrUrl) ||
+    normalizeQrTargetUrl(explicitExternalUrl);
+  const displayPayload = targetUrl || rawPayload;
+  const isQrSource = Boolean(decodedQr || explicitQrUrl);
+
+  return { displayPayload, targetUrl, isQrSource };
+}
+
+function LinkifiedText({ text }: { text: string }) {
+  const parts = useMemo(() => {
+    const regex = /(https?:\/\/[^\s"'<>]+)/gi;
+    const tokens: Array<{ type: 'text' | 'url'; value: string }> = [];
+    let lastIndex = 0;
+    for (const match of text.matchAll(regex)) {
+      const idx = match.index ?? -1;
+      if (idx < 0) continue;
+      if (idx > lastIndex) {
+        tokens.push({ type: 'text', value: text.slice(lastIndex, idx) });
+      }
+      let rawUrl = match[0];
+      let trailing = '';
+      while (/[.,;:!?)]$/.test(rawUrl)) {
+        if (rawUrl.endsWith(')') && rawUrl.split('(').length >= rawUrl.split(')').length) {
+          break;
+        }
+        trailing = rawUrl.slice(-1) + trailing;
+        rawUrl = rawUrl.slice(0, -1);
+      }
+      tokens.push({ type: 'url', value: rawUrl });
+      if (trailing) {
+        tokens.push({ type: 'text', value: trailing });
+      }
+      lastIndex = idx + match[0].length;
+    }
+    if (lastIndex < text.length) {
+      tokens.push({ type: 'text', value: text.slice(lastIndex) });
+    }
+    return tokens;
+  }, [text]);
+
+  return (
+    <>
+      {parts.map((part, index) =>
+        part.type === 'url' ? (
+          <a
+            key={`${part.value}-${index}`}
+            href={part.value}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-evidence-link"
+            onClick={(event) => event.stopPropagation()}
+          >
+            {part.value}
+          </a>
+        ) : (
+          <span key={`t-${index}`}>{part.value}</span>
+        )
+      )}
+    </>
+  );
+}
+
+function EvidenceQrActionBar({
+  imageSrc,
+  qrUrl,
+  externalUrl,
+}: {
+  imageSrc?: string;
+  qrUrl?: string;
+  externalUrl?: string;
+}) {
+  const { displayPayload, targetUrl, isQrSource } = useResolvedEvidenceLink(
+    imageSrc,
+    qrUrl,
+    externalUrl
+  );
+  const [copied, setCopied] = useState(false);
+
+  if (!displayPayload && !targetUrl) return null;
+
+  const handleCopy = (event: React.MouseEvent) => {
+    event.stopPropagation();
+    if (!displayPayload) return;
+    void navigator.clipboard?.writeText(displayPayload).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
+
+  return (
+    <div
+      className="evidence-qr-bar"
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      <div className="evidence-qr-badge" title={displayPayload}>
+        <QrCode size={13} />
+        <code>{displayPayload}</code>
+        <button
+          type="button"
+          className="evidence-qr-copy-btn"
+          onClick={handleCopy}
+          title="Copy decoded QR / link"
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      {targetUrl && (
+        <a
+          href={targetUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="evidence-qr-link-btn"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <ExternalLink size={13} />
+          <span>{isQrSource ? 'Open QR Link ↗' : 'Open Link ↗'}</span>
+        </a>
+      )}
+    </div>
+  );
 }
 
 const iconByName = {
@@ -479,9 +726,39 @@ function formatAnnouncementDate(createdAt?: string | { toDate?: () => Date }): s
   if (!createdAt) return 'ARENA NOTICE';
   if (typeof createdAt === 'string') {
     const parsed = new Date(createdAt);
-    return Number.isNaN(parsed.getTime()) ? 'ARENA NOTICE' : parsed.toLocaleDateString();
+    return Number.isNaN(parsed.getTime())
+      ? 'ARENA NOTICE'
+      : parsed.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
   }
-  return createdAt.toDate?.().toLocaleDateString() || 'ARENA NOTICE';
+  const date = createdAt.toDate?.();
+  return date
+    ? date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
+    : 'ARENA NOTICE';
+}
+
+const ANNOUNCEMENTS_SEEN_STORAGE_KEY = 'arena-seen-announcement-keys';
+
+function getAnnouncementKey(item: AnnouncementItem): string {
+  const created =
+    typeof item.createdAt === 'string'
+      ? item.createdAt
+      : item.createdAt?.toDate?.()?.toISOString() || '';
+  return `${item.id || ''}:${created}:${item.title}`;
+}
+
+function readSeenAnnouncementKeys(): string[] {
+  if (typeof window === 'undefined') return [];
+  const list = stored<unknown[]>(ANNOUNCEMENTS_SEEN_STORAGE_KEY, []);
+  return Array.isArray(list) ? list.filter((entry): entry is string => typeof entry === 'string') : [];
+}
+
+function saveSeenAnnouncementKeys(keys: string[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(ANNOUNCEMENTS_SEEN_STORAGE_KEY, JSON.stringify(keys.slice(0, 30)));
+  } catch {
+    // Ignore storage quota errors.
+  }
 }
 
 type CaseTab = 'Evidence' | 'Suspects';
@@ -835,6 +1112,14 @@ export default function App() {
   );
   const [muted, setMuted] = useState<boolean>(() => stored('arena-muted', true));
   const [mobileMenu, setMobileMenu] = useState(false);
+  const [seenAnnouncementKeys, setSeenAnnouncementKeys] = useState<string[]>(() =>
+    readSeenAnnouncementKeys()
+  );
+  const [announcementPopupOpen, setAnnouncementPopupOpen] = useState(false);
+  const [popupAnnouncement, setPopupAnnouncement] = useState<AnnouncementItem | null>(null);
+  const lastAlertedAnnouncementKeyRef = useRef<string>('');
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
   const teamInfoRef = useRef(teamInfo);
   teamInfoRef.current = teamInfo;
   const pageRef = useRef(page);
@@ -845,6 +1130,54 @@ export default function App() {
   caseTabRef.current = caseTab;
   const difficultyFilterRef = useRef(difficultyFilter);
   difficultyFilterRef.current = difficultyFilter;
+
+  const latestAnnouncement = announcements[0] || null;
+  const hasUnreadAnnouncement = Boolean(
+    latestAnnouncement && !seenAnnouncementKeys.includes(getAnnouncementKey(latestAnnouncement))
+  );
+
+  const dismissAnnouncementPopup = useCallback(() => {
+    setAnnouncementPopupOpen(false);
+    if (!announcements.length) return;
+    setSeenAnnouncementKeys((prev) => {
+      const merged = Array.from(
+        new Set([...announcements.map(getAnnouncementKey), ...prev])
+      ).slice(0, 30);
+      saveSeenAnnouncementKeys(merged);
+      return merged;
+    });
+  }, [announcements]);
+
+  const openAnnouncementPopup = useCallback(
+    (item?: AnnouncementItem) => {
+      setPopupAnnouncement(item || announcements[0] || null);
+      setAnnouncementPopupOpen(true);
+    },
+    [announcements]
+  );
+
+  useEffect(() => {
+    if (!teamInfo || !latestAnnouncement) return;
+    const latestKey = getAnnouncementKey(latestAnnouncement);
+    if (seenAnnouncementKeys.includes(latestKey)) return;
+    setPopupAnnouncement(latestAnnouncement);
+    setAnnouncementPopupOpen(true);
+    if (lastAlertedAnnouncementKeyRef.current !== latestKey) {
+      lastAlertedAnnouncementKeyRef.current = latestKey;
+      playSignal(mutedRef.current, 780);
+    }
+  }, [teamInfo, latestAnnouncement, seenAnnouncementKeys]);
+
+  useEffect(() => {
+    if (!announcementPopupOpen) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        dismissAnnouncementPopup();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [announcementPopupOpen, dismissAnnouncementPopup]);
 
   const activateLocalBackend = useCallback(async (): Promise<boolean> => {
     if (localBackendRef.current) return true;
@@ -1014,7 +1347,7 @@ export default function App() {
   const refreshArenaData = useCallback(
     async (explicit = false) => {
       if (!user) return;
-      if (!supabase || useLocalBackend) {
+      if (!supabase || useLocalBackend || localBackendRef.current) {
         try {
           const stateHeaders: Record<string, string> = { 'x-arena-player': user.id };
           if (adminToken) stateHeaders['x-arena-admin'] = adminToken;
@@ -1028,15 +1361,29 @@ export default function App() {
             stats?: { registered_teams?: number };
             isAdmin?: boolean;
           };
-          setLeaderboard((payload.rankings || []).map(mapRanking));
+          const nextRankings = (payload.rankings || []).map(mapRanking);
+          const nextGames = (payload.games || []).map(mapGame);
+          const nextAnnouncements = (payload.announcements || []).map(mapAnnouncement);
+          const nextRegisteredCount =
+            typeof payload.stats?.registered_teams === 'number'
+              ? payload.stats.registered_teams
+              : null;
+
+          setLeaderboard(nextRankings);
           if (typeof payload.myRank === 'number') {
             setServerMyRank(payload.myRank);
           }
-          setGames((payload.games || []).map(mapGame));
-          setAnnouncements((payload.announcements || []).map(mapAnnouncement));
-          if (typeof payload.stats?.registered_teams === 'number') {
-            setRegisteredCount(payload.stats.registered_teams);
+          setGames(nextGames);
+          setAnnouncements(nextAnnouncements);
+          if (nextRegisteredCount !== null) {
+            setRegisteredCount(nextRegisteredCount);
           }
+          writeCachedSharedArenaState({
+            games: nextGames,
+            announcements: nextAnnouncements,
+            registeredCount: nextRegisteredCount,
+            leaderboard: nextRankings,
+          });
           if (typeof payload.isAdmin === 'boolean') {
             if (payload.isAdmin) {
               setAdmin(true);
@@ -1061,6 +1408,57 @@ export default function App() {
 
       const client = supabase;
       try {
+        // Prefer Edge Function `getSharedState` (reads directly from Neon where writes go).
+        try {
+          const sharedPayload = await invokeRef.current<{
+            myRanking?: Record<string, unknown> | null;
+            games?: Record<string, unknown>[];
+            announcements?: Record<string, unknown>[];
+            registeredCount?: number | null;
+          }>('getSharedState', { teamId: teamInfo?.id || '' });
+
+          let nextLeaderboard = initialSharedCacheRef.current.leaderboard;
+          if (sharedPayload.myRanking) {
+            const ownEntry = mapRanking(sharedPayload.myRanking);
+            setLeaderboard((prev) => {
+              const others = prev.filter(
+                (entry) => entry.teamId !== ownEntry.teamId && entry.id !== ownEntry.id
+              );
+              nextLeaderboard = [ownEntry, ...others];
+              return nextLeaderboard;
+            });
+          }
+          const nextGames = Array.isArray(sharedPayload.games)
+            ? sharedPayload.games.map(mapGame)
+            : initialSharedCacheRef.current.games;
+          const nextAnnouncements = Array.isArray(sharedPayload.announcements)
+            ? sharedPayload.announcements.map(mapAnnouncement)
+            : initialSharedCacheRef.current.announcements;
+          const nextRegisteredCount =
+            typeof sharedPayload.registeredCount === 'number'
+              ? sharedPayload.registeredCount
+              : initialSharedCacheRef.current.registeredCount;
+
+          setGames(nextGames);
+          setAnnouncements(nextAnnouncements);
+          if (nextRegisteredCount !== null) {
+            setRegisteredCount(nextRegisteredCount);
+          }
+          writeCachedSharedArenaState({
+            games: nextGames,
+            announcements: nextAnnouncements,
+            registeredCount: nextRegisteredCount,
+            leaderboard: nextLeaderboard,
+          });
+          return;
+        } catch (edgeErr) {
+          const edgeMsg = edgeErr instanceof Error ? edgeErr.message : '';
+          if (!edgeMsg.includes('Unknown action')) {
+            throw edgeErr;
+          }
+          // Fall through to legacy Supabase direct query if Edge Function hasn't been redeployed yet.
+        }
+
         const teamIdForRank = teamInfo?.id || '';
         const myRankQuery = teamIdForRank
           ? client
@@ -1086,7 +1484,7 @@ export default function App() {
             .from('announcements')
             .select('id, title, message, created_at')
             .order('created_at', { ascending: false })
-            .limit(4),
+            .limit(6),
           client.from('stats').select('registered_teams').eq('id', 1).maybeSingle(),
         ]);
 
@@ -1112,11 +1510,11 @@ export default function App() {
             return nextLeaderboard;
           });
         }
-        if (!gamesRes.error) {
+        if (!gamesRes.error && (gamesRes.data || []).length > 0) {
           nextGames = (gamesRes.data || []).map(mapGame);
           setGames(nextGames);
         }
-        if (!announcementsRes.error) {
+        if (!announcementsRes.error && (announcementsRes.data || []).length > 0) {
           nextAnnouncements = (announcementsRes.data || []).map(mapAnnouncement);
           setAnnouncements(nextAnnouncements);
         }
@@ -1131,11 +1529,6 @@ export default function App() {
             registeredCount: nextRegisteredCount,
             leaderboard: nextLeaderboard,
           });
-          try {
-            sessionStorage.setItem(SESSION_HYDRATED_KEY, user.id);
-          } catch {
-            // Ignore sessionStorage restriction errors.
-          }
         }
       } catch (err) {
         recordSupabaseFailure(err);
@@ -1190,16 +1583,6 @@ export default function App() {
       return undefined;
     }
     initialLoadedUserIdRef.current = user.id;
-
-    try {
-      const alreadyHydrated = sessionStorage.getItem(SESSION_HYDRATED_KEY) === user.id;
-      const hasCachedGames = initialSharedCacheRef.current.games.length > 0;
-      if (alreadyHydrated && hasCachedGames) {
-        return undefined;
-      }
-    } catch {
-      // Fall through to one-time initial load if sessionStorage is unavailable.
-    }
 
     void refreshArenaDataRef.current();
     return undefined;
@@ -2879,6 +3262,21 @@ export default function App() {
               </span>
             </div>
             <button
+              type="button"
+              className={`icon-button announcement-bell-btn ${hasUnreadAnnouncement ? 'has-unread' : ''}`}
+              aria-label={hasUnreadAnnouncement ? 'New announcement available' : 'View announcements'}
+              title={hasUnreadAnnouncement ? 'New announcement available' : 'Announcements'}
+              onClick={() => openAnnouncementPopup()}
+            >
+              <Bell size={17} />
+              {(hasUnreadAnnouncement || announcements.length > 0) && (
+                <span
+                  className={`announcement-bell-dot ${hasUnreadAnnouncement ? 'is-unread' : ''}`}
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+            <button
               className="icon-button"
               aria-label="Toggle sound effects"
               title={muted ? 'Sound muted' : 'Sound on'}
@@ -2967,6 +3365,7 @@ export default function App() {
                     completedCount={completed.length}
                     setPage={goTo}
                     onRefreshStatus={() => void refreshArenaData(true)}
+                    onOpenAnnouncementPopup={openAnnouncementPopup}
                   />
                 )}
                 {page === 'Dashboard' && (
@@ -3025,6 +3424,17 @@ export default function App() {
                 lockAdmin={lockAdmin}
                 refreshArenaData={refreshArenaData}
                 onNewGameCreated={() => clearIncompleteLocalTimers(teamInfo?.id)}
+                onAnnouncementPublished={(created) => {
+                  setAnnouncements((prev) => {
+                    const deduped = prev.filter((entry) => entry.id !== created.id);
+                    const next = [created, ...deduped].slice(0, 6);
+                    writeCachedSharedArenaState({
+                      ...readCachedSharedArenaState(),
+                      announcements: next,
+                    });
+                    return next;
+                  });
+                }}
               />
             )}
           </motion.div>
@@ -3037,6 +3447,102 @@ export default function App() {
           </span>
         </footer>
       </main>
+
+      {announcementPopupOpen && (
+        <div
+          className="arena-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="announcement-modal-title"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              dismissAnnouncementPopup();
+            }
+          }}
+        >
+          <div className="arena-modal-card is-compact announcement-modal">
+            <div className="arena-modal-head">
+              <div className="announcement-modal-title-row">
+                <span className="announcement-modal-badge">
+                  <Bell size={18} />
+                </span>
+                <div>
+                  <div className="eyebrow">ADMIN ANNOUNCEMENT</div>
+                  <h3 id="announcement-modal-title">
+                    {popupAnnouncement?.title || 'Arena Announcements'}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Close announcement"
+                onClick={dismissAnnouncementPopup}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {popupAnnouncement ? (
+              <div className="announcement-modal-body">
+                <div className="announcement-modal-meta">
+                  <Radio size={13} />
+                  <span>{formatAnnouncementDate(popupAnnouncement.createdAt)}</span>
+                </div>
+                <p>{popupAnnouncement.message}</p>
+              </div>
+            ) : (
+              <div className="announcement-modal-body is-empty">
+                <p>No announcements have been posted by the admin yet.</p>
+              </div>
+            )}
+
+            {announcements.length > 1 && (
+              <div className="announcement-modal-history">
+                <div className="eyebrow">RECENT ANNOUNCEMENTS</div>
+                <div className="announcement-history-list">
+                  {announcements
+                    .filter((item) => item.id !== popupAnnouncement?.id)
+                    .slice(0, 3)
+                    .map((item) => (
+                      <button
+                        type="button"
+                        key={item.id}
+                        className="announcement-history-item"
+                        onClick={() => setPopupAnnouncement(item)}
+                      >
+                        <div>
+                          <strong>{item.title}</strong>
+                          <p>{item.message}</p>
+                        </div>
+                        <small>{formatAnnouncementDate(item.createdAt)}</small>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            <div className="arena-modal-actions">
+              <button
+                type="button"
+                className="button button-outline"
+                onClick={() => void refreshArenaData(true)}
+              >
+                <Radio size={14} />
+                <span>Refresh</span>
+              </button>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={dismissAnnouncementPopup}
+              >
+                <Check size={15} />
+                <span>Got it</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -3185,6 +3691,7 @@ function HomeView({
   completedCount,
   setPage,
   onRefreshStatus,
+  onOpenAnnouncementPopup,
 }: {
   cases: InvestigationCase[];
   games: GameLobby[];
@@ -3195,6 +3702,7 @@ function HomeView({
   completedCount: number;
   setPage: (p: PageName) => void;
   onRefreshStatus: () => void;
+  onOpenAnnouncementPopup: (item?: AnnouncementItem) => void;
 }) {
   const liveGamesCount = games.filter((game) => game.status === 'live').length;
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
@@ -3514,20 +4022,41 @@ function HomeView({
       <section className="section-block announcement-section backdrop-blur-md">
         <div className="section-heading">
           <div>
-            <div className="eyebrow">ARENA DISPATCHES</div>
-            <h2>Latest intel</h2>
+            <div className="eyebrow">ADMIN ANNOUNCEMENTS</div>
+            <h2>Announcements</h2>
           </div>
           <div className="rules-header-actions">
             <button type="button" className="button button-outline" onClick={onRefreshStatus}>
               <Radio size={15} />
               <span>Refresh status</span>
             </button>
-            <Bell size={16} />
+            {announcements.length > 0 && (
+              <button
+                type="button"
+                className="button button-outline"
+                onClick={() => onOpenAnnouncementPopup(announcements[0])}
+              >
+                <Bell size={15} />
+                <span>View popup</span>
+              </button>
+            )}
           </div>
         </div>
         {announcements.length ? (
           announcements.map((item) => (
-            <article className="dispatch" key={item.id}>
+            <article
+              className="dispatch dispatch-clickable"
+              key={item.id}
+              onClick={() => onOpenAnnouncementPopup(item)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  onOpenAnnouncementPopup(item);
+                }
+              }}
+            >
               <span className="dispatch-icon">
                 <Bell size={15} />
               </span>
@@ -3545,7 +4074,7 @@ function HomeView({
             </span>
             <div>
               <strong>All channels quiet</strong>
-              <p>New event announcements will appear here.</p>
+              <p>New event announcements will appear here and pop up automatically.</p>
               <small>STANDING BY</small>
             </div>
           </div>
@@ -4117,6 +4646,8 @@ function InvestigationView({
     src: string;
     title: string;
     detail: string;
+    qrUrl?: string;
+    externalUrl?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -4270,7 +4801,9 @@ function InvestigationView({
                 </div>
                 <div>
                   <div className="eyebrow">MISSION BRIEFING</div>
-                  <p>{activeCase.briefing}</p>
+                  <p>
+                    <LinkifiedText text={activeCase.briefing} />
+                  </p>
                   <small>
                     <Shield size={12} />
                     <span>{activeCase.incident}</span>
@@ -4329,7 +4862,9 @@ function InvestigationView({
                             </span>
                           </div>
                           <strong>{item.title}</strong>
-                          <p>{item.detail}</p>
+                          <p>
+                            <LinkifiedText text={item.detail} />
+                          </p>
                           {item.image && (
                             <div className="evidence-image-wrap">
                               <img
@@ -4347,6 +4882,8 @@ function InvestigationView({
                                     src: item.image!,
                                     title: item.title,
                                     detail: item.detail,
+                                    qrUrl: item.qrUrl,
+                                    externalUrl: item.externalUrl,
                                   });
                                 }}
                               >
@@ -4355,6 +4892,11 @@ function InvestigationView({
                               </button>
                             </div>
                           )}
+                          <EvidenceQrActionBar
+                            imageSrc={item.image}
+                            qrUrl={item.qrUrl}
+                            externalUrl={item.externalUrl}
+                          />
                           <span className="evidence-action">
                             {picked ? (
                               <>
@@ -4381,31 +4923,74 @@ function InvestigationView({
               {activeTab === 'Suspects' &&
                 (activeCase.suspects.length > 0 ? (
                   <div className="suspect-grid">
-                    {activeCase.suspects.map((suspect, index) => (
-                      <article className="suspect-card" key={suspect.name}>
-                        <div className="suspect-avatar">
-                          {suspect.name
-                            .split(' ')
+                    {activeCase.suspects.map((suspect, index) => {
+                      const hasName = suspect.name.trim().length > 0;
+                      const hasRole = suspect.role.trim().length > 0;
+                      const hasNote = suspect.note.trim().length > 0;
+                      const initials = hasName
+                        ? suspect.name
+                            .trim()
+                            .split(/\s+/)
                             .map((part) => part[0])
                             .slice(0, 2)
                             .join('')
-                            .toUpperCase()}
-                        </div>
-                        <span className="suspect-number">
-                          PERSON OF INTEREST · 0{index + 1}
-                        </span>
-                        <h3>{suspect.name}</h3>
-                        <small>{suspect.role}</small>
-                        <p>{suspect.note}</p>
-                        <span className="suspect-status">UNDER REVIEW</span>
-                      </article>
-                    ))}
+                            .toUpperCase()
+                        : '?';
+                      return (
+                        <article
+                          className="suspect-card"
+                          key={`${activeCase.id}-suspect-${index}`}
+                        >
+                          <div className="suspect-avatar">{initials}</div>
+                          <span className="suspect-number">
+                            PERSON OF INTEREST · 0{index + 1}
+                          </span>
+                          <h3>
+                            {hasName ? (
+                              suspect.name
+                            ) : (
+                              <span
+                                className="suspect-blank-slot suspect-blank-slot-title"
+                                aria-label="Blank suspect name"
+                              >
+                                &nbsp;
+                              </span>
+                            )}
+                          </h3>
+                          <small>
+                            {hasRole ? (
+                              suspect.role
+                            ) : (
+                              <span
+                                className="suspect-blank-slot suspect-blank-slot-role"
+                                aria-label="Blank suspect role"
+                              >
+                                &nbsp;
+                              </span>
+                            )}
+                          </small>
+                          <p>
+                            {hasNote ? (
+                              suspect.note
+                            ) : (
+                              <span
+                                className="suspect-blank-slot suspect-blank-slot-note"
+                                aria-label="Blank suspect statement"
+                              >
+                                &nbsp;
+                              </span>
+                            )}
+                          </p>
+                          <span className="suspect-status">UNDER REVIEW</span>
+                        </article>
+                      );
+                    })}
                   </div>
                 ) : (
                   <EmptyState
                     icon={Users}
-                    title="No suspects listed yet"
-                    copy="Suspect profiles for this case will appear here once added."
+                    title="Suspects unlocked via Evidence"
+                    copy="Use the Evidence clues (such as the Find ME QR code and location puzzle) to uncover the suspects."
                   />
                 ))}
 
@@ -4600,7 +5185,14 @@ function InvestigationView({
             <div className="image-lightbox-body">
               <img src={zoomedImage.src} alt={zoomedImage.title} />
             </div>
-            <p className="image-lightbox-caption">{zoomedImage.detail}</p>
+            <EvidenceQrActionBar
+              imageSrc={zoomedImage.src}
+              qrUrl={zoomedImage.qrUrl}
+              externalUrl={zoomedImage.externalUrl}
+            />
+            <p className="image-lightbox-caption">
+              <LinkifiedText text={zoomedImage.detail} />
+            </p>
           </div>
         </div>
       )}
@@ -4767,6 +5359,7 @@ function AdminView({
   lockAdmin,
   refreshArenaData,
   onNewGameCreated,
+  onAnnouncementPublished,
 }: {
   admin: boolean;
   hasLiveEvent: boolean;
@@ -4784,6 +5377,7 @@ function AdminView({
   lockAdmin: () => void;
   refreshArenaData: (explicit?: boolean) => Promise<void>;
   onNewGameCreated: () => void;
+  onAnnouncementPublished: (item: AnnouncementItem) => void;
 }) {
   const [announcement, setAnnouncement] = useState({ title: '', message: '' });
   const [durationInput, setDurationInput] = useState<string>(String(configuredGameMinutes));
@@ -5041,9 +5635,27 @@ function AdminView({
 
   const publishAnnouncement = async (event: FormEvent) => {
     event.preventDefault();
+    const trimmedTitle = announcement.title.trim();
+    const trimmedMessage = announcement.message.trim();
+    if (!trimmedTitle || !trimmedMessage) return;
     setAnnounceBusy(true);
     try {
-      await invoke('adminAnnounce', announcement);
+      const response = await invoke<Record<string, unknown>>('adminAnnounce', {
+        title: trimmedTitle,
+        message: trimmedMessage,
+      });
+      const rawCreated =
+        response?.announcement && typeof response.announcement === 'object'
+          ? (response.announcement as Record<string, unknown>)
+          : typeof response?.id === 'string'
+          ? response
+          : {
+              id: `ann_${Date.now()}`,
+              title: trimmedTitle,
+              message: trimmedMessage,
+              createdAt: new Date().toISOString(),
+            };
+      onAnnouncementPublished(mapAnnouncement(rawCreated));
       setAnnouncement({ title: '', message: '' });
       setNotice('Announcement published.');
       await refreshArenaData();
