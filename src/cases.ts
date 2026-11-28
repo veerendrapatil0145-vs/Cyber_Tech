@@ -1033,19 +1033,7 @@ export const cases: InvestigationCase[] = [
       {
         type: 'SECRET HINT',
         title: 'Secret Location Riddle',
-        detail:
-          '"I have no face, but I can get everyone\'s attention. I have no legs, but I can travel across the BEC campus. Sometimes I bring music, sometimes announcements, and sometimes a lecturer\'s warning! Who am I?" (Location).',
-      },
-      {
-        type: 'MEDIA LOG',
-        title: 'Laptop Media Log',
-        detail: "06:45 PM — Audio Track Switched to modem_noise.mp3 on Varun's Laptop.",
-      },
-      {
-        type: 'CCTV LOG',
-        title: 'Stage Front Photo (06:45 PM) & Balcony CCTV (06:44 PM)',
-        detail:
-          "Stage Front Photo (06:45 PM) shows Varun standing down at the front stage edge fixing a dancer's wireless mic pack. Balcony CCTV (06:44 PM): While Varun is down on stage, Pranav leans over the unattended balcony sound desk and hits Play on Varun's laptop, dropping a green foam earplug.",
+        detail: '"Where engines go silent for a while."',
       },
     ],
     suspects: [
@@ -1072,8 +1060,7 @@ export const cases: InvestigationCase[] = [
     ],
     timeline: [],
     hints: [
-      "Verify Varun's alibi at 06:45 PM using the Stage Front Photo.",
-      'Match the Balcony CCTV (06:44 PM) and dropped green foam earplug to Pranav.',
+      'Where engines go silent for a while.',
     ],
   },
   {
