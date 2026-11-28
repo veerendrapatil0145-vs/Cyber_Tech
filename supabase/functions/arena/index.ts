@@ -1269,52 +1269,113 @@ Deno.serve(async (req) => {
       if (!applyToAll && !UUID_RE.test(gameId)) {
         return json({ error: 'Invalid game ID.' }, 400);
       }
+      const nextName =
+        typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : null;
 
-      if (status === 'paused' && applyToAll) {
-        await sql`
-          UPDATE public.games
-          SET status = 'paused'
-          WHERE status = 'live'
-        `;
-        if (UUID_RE.test(gameId)) {
+      if (status === 'paused') {
+        if (applyToAll) {
           await sql`
             UPDATE public.games
             SET status = 'paused'
-            WHERE id = ${gameId}::uuid AND status <> 'ended'
+            WHERE status = 'live'
           `;
+          if (UUID_RE.test(gameId)) {
+            await sql`
+              UPDATE public.games
+              SET status = 'paused'
+              WHERE id = ${gameId}::uuid AND status <> 'ended'
+            `;
+          }
+        } else {
+          const pausedRows = await sql`
+            UPDATE public.games
+            SET status = 'paused'
+            WHERE id = ${gameId}::uuid AND status <> 'ended'
+            RETURNING id
+          `;
+          if (pausedRows.length === 0) {
+            await sql`
+              UPDATE public.games
+              SET status = 'paused'
+              WHERE status = 'live'
+            `;
+          }
         }
-      } else if (status === 'ended' && applyToAll) {
-        await sql`
-          UPDATE public.games
-          SET status = 'ended'
-          WHERE status <> 'ended'
-        `;
-      } else if (typeof payload.name === 'string' && payload.name.trim()) {
-        if (status === 'live') {
+      } else if (status === 'ended') {
+        if (applyToAll) {
           await sql`
             UPDATE public.games
             SET status = 'ended'
-            WHERE id <> ${gameId}::uuid AND status <> 'ended'
+            WHERE status <> 'ended'
           `;
+        } else {
+          const endedRows = await sql`
+            UPDATE public.games
+            SET status = 'ended'
+            WHERE id = ${gameId}::uuid
+            RETURNING id
+          `;
+          if (endedRows.length === 0) {
+            await sql`
+              UPDATE public.games
+              SET status = 'ended'
+              WHERE status <> 'ended'
+            `;
+          }
         }
-        await sql`
-          UPDATE public.games
-          SET status = ${status}, name = ${payload.name.trim()}
-          WHERE id = ${gameId}::uuid
-        `;
       } else {
         if (status === 'live') {
-          await sql`
-            UPDATE public.games
-            SET status = 'ended'
-            WHERE id <> ${gameId}::uuid AND status <> 'ended'
-          `;
+          if (UUID_RE.test(gameId)) {
+            await sql`
+              UPDATE public.games
+              SET status = 'ended'
+              WHERE id <> ${gameId}::uuid AND status <> 'ended'
+            `;
+          }
         }
-        await sql`
-          UPDATE public.games
-          SET status = ${status}
-          WHERE id = ${gameId}::uuid
-        `;
+        let updatedRows: Record<string, unknown>[] = [];
+        if (UUID_RE.test(gameId)) {
+          updatedRows = nextName
+            ? await sql`
+                UPDATE public.games
+                SET status = ${status}, name = ${nextName}
+                WHERE id = ${gameId}::uuid
+                RETURNING id
+              `
+            : await sql`
+                UPDATE public.games
+                SET status = ${status}
+                WHERE id = ${gameId}::uuid
+                RETURNING id
+              `;
+        } else if (applyToAll) {
+          const latestRows = await sql`
+            SELECT id
+            FROM public.games
+            WHERE status <> 'ended'
+            ORDER BY created_at DESC
+            LIMIT 1
+          `;
+          const targetId = latestRows[0]?.id ? String(latestRows[0].id) : '';
+          if (targetId && UUID_RE.test(targetId)) {
+            updatedRows = nextName
+              ? await sql`
+                  UPDATE public.games
+                  SET status = ${status}, name = ${nextName}
+                  WHERE id = ${targetId}::uuid
+                  RETURNING id
+                `
+              : await sql`
+                  UPDATE public.games
+                  SET status = ${status}
+                  WHERE id = ${targetId}::uuid
+                  RETURNING id
+                `;
+          }
+        }
+        if (updatedRows.length === 0) {
+          return json({ error: 'Event not found.' }, 404);
+        }
       }
 
       const updatedGames = await sql`
@@ -1337,11 +1398,12 @@ Deno.serve(async (req) => {
         VALUES (${title}, ${message})
         RETURNING id, title, message, created_at
       `;
-      return json({ ok: true, announcement: inserted[0] || null });
+      const created = inserted[0] || null;
+      return json({ ...(created || {}), ok: true, announcement: created });
     }
 
     if (action === 'adminListTeams') {
-      const [teamRows, rankingRows] = await Promise.all([
+      const [teamRows, rankingRows, gameRows, announcementRows] = await Promise.all([
         sql`
           SELECT id, name, member_ids
           FROM public.teams
@@ -1353,6 +1415,18 @@ Deno.serve(async (req) => {
           FROM public.rankings
           ORDER BY score DESC
           LIMIT 200
+        `,
+        sql`
+          SELECT id, name, case_id, status, participant_count, created_at
+          FROM public.games
+          ORDER BY created_at DESC
+          LIMIT 5
+        `,
+        sql`
+          SELECT id, title, message, created_at
+          FROM public.announcements
+          ORDER BY created_at DESC
+          LIMIT 6
         `,
       ]);
 
@@ -1366,6 +1440,8 @@ Deno.serve(async (req) => {
           ...row,
           case_scores: compactCaseScores(row.case_scores),
         })),
+        games: gameRows,
+        announcements: announcementRows,
       });
     }
 

@@ -1128,6 +1128,10 @@ export default function App() {
   const localAdminAnnounceOverrideRef = useRef(false);
   const lastArenaSyncAtRef = useRef<number>(0);
   const lastAlertedAnnouncementKeyRef = useRef<string>('');
+  const realtimeChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null);
+  const realtimeSubscribedRef = useRef(false);
+  const leaderboardRef = useRef<RankingEntry[]>(leaderboard);
+  leaderboardRef.current = leaderboard;
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
   const teamInfoRef = useRef(teamInfo);
@@ -1241,7 +1245,7 @@ export default function App() {
       if (!resolvedUser && active) {
         void enableLocalFallbackSession();
       }
-    }, 2500);
+    }, 8000);
 
     const {
       data: { subscription },
@@ -1263,7 +1267,7 @@ export default function App() {
           Promise.race([
             client.auth.signInAnonymously(),
             new Promise<{ error: Error }>((resolve) =>
-              window.setTimeout(() => resolve({ error: new Error('Anonymous sign-in timed out.') }), 2500)
+              window.setTimeout(() => resolve({ error: new Error('Anonymous sign-in timed out.') }), 8000)
             ),
           ])
             .then((res) => {
@@ -1436,27 +1440,25 @@ export default function App() {
           localAdminGameOverrideRef.current = false;
           localAdminAnnounceOverrideRef.current = false;
 
-          let nextLeaderboard = initialSharedCacheRef.current.leaderboard;
+          let nextLeaderboard = leaderboardRef.current;
           if (sharedPayload.myRanking) {
             const ownEntry = mapRanking(sharedPayload.myRanking);
-            setLeaderboard((prev) => {
-              const others = prev.filter(
-                (entry) => entry.teamId !== ownEntry.teamId && entry.id !== ownEntry.id
-              );
-              nextLeaderboard = [ownEntry, ...others];
-              return nextLeaderboard;
-            });
+            const others = leaderboardRef.current.filter(
+              (entry) => entry.teamId !== ownEntry.teamId && entry.id !== ownEntry.id
+            );
+            nextLeaderboard = [ownEntry, ...others];
+            setLeaderboard(nextLeaderboard);
           }
           const nextGames = Array.isArray(sharedPayload.games)
             ? sharedPayload.games.map(mapGame)
-            : initialSharedCacheRef.current.games;
+            : readCachedSharedArenaState().games;
           const nextAnnouncements = Array.isArray(sharedPayload.announcements)
             ? sharedPayload.announcements.map(mapAnnouncement)
-            : initialSharedCacheRef.current.announcements;
+            : readCachedSharedArenaState().announcements;
           const nextRegisteredCount =
             typeof sharedPayload.registeredCount === 'number'
               ? sharedPayload.registeredCount
-              : initialSharedCacheRef.current.registeredCount;
+              : readCachedSharedArenaState().registeredCount;
 
           setGames(nextGames);
           setAnnouncements(nextAnnouncements);
@@ -1520,20 +1522,18 @@ export default function App() {
           resetSupabaseBackoff();
         }
 
-        let nextLeaderboard = initialSharedCacheRef.current.leaderboard;
+        let nextLeaderboard = leaderboardRef.current;
         let nextGames = readCachedSharedArenaState().games;
         let nextAnnouncements = readCachedSharedArenaState().announcements;
-        let nextRegisteredCount = initialSharedCacheRef.current.registeredCount;
+        let nextRegisteredCount = readCachedSharedArenaState().registeredCount;
 
         if (!myRankRes.error && myRankRes.data) {
           const ownEntry = mapRanking(myRankRes.data as Record<string, unknown>);
-          setLeaderboard((prev) => {
-            const others = prev.filter(
-              (entry) => entry.teamId !== ownEntry.teamId && entry.id !== ownEntry.id
-            );
-            nextLeaderboard = [ownEntry, ...others];
-            return nextLeaderboard;
-          });
+          const others = leaderboardRef.current.filter(
+            (entry) => entry.teamId !== ownEntry.teamId && entry.id !== ownEntry.id
+          );
+          nextLeaderboard = [ownEntry, ...others];
+          setLeaderboard(nextLeaderboard);
         }
         if (!localAdminGameOverrideRef.current && !gamesRes.error && (gamesRes.data || []).length > 0) {
           nextGames = (gamesRes.data || []).map(mapGame);
@@ -1639,16 +1639,72 @@ export default function App() {
     [user]
   );
 
-  const broadcastArenaSync = useCallback(() => {
-    if (typeof BroadcastChannel === 'undefined') return;
-    try {
-      const channel = new BroadcastChannel('arena-state-sync');
-      channel.postMessage({ type: 'refresh', at: Date.now() });
-      channel.close();
-    } catch {
-      // Ignore BroadcastChannel errors in restricted contexts.
-    }
-  }, []);
+  const broadcastArenaSync = useCallback(
+    (payload?: { games?: GameLobby[]; announcement?: AnnouncementItem }) => {
+      const messagePayload = {
+        type: 'refresh',
+        ...(payload || {}),
+        at: Date.now(),
+      };
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          const channel = new BroadcastChannel('arena-state-sync');
+          channel.postMessage(messagePayload);
+          channel.close();
+        } catch {
+          // Ignore BroadcastChannel errors in restricted contexts.
+        }
+      }
+      if (realtimeChannelRef.current && realtimeSubscribedRef.current) {
+        void realtimeChannelRef.current
+          .send({
+            type: 'broadcast',
+            event: 'arena-sync',
+            payload: messagePayload,
+          })
+          .catch(() => {});
+      }
+    },
+    []
+  );
+
+  const applyBroadcastPayload = useCallback(
+    (rawPayload: unknown) => {
+      if (!rawPayload || typeof rawPayload !== 'object') return;
+      const incoming = rawPayload as {
+        games?: Record<string, unknown>[];
+        announcement?: Record<string, unknown>;
+      };
+      if (Array.isArray(incoming.games)) {
+        localAdminGameOverrideRef.current = false;
+        const mappedGames = incoming.games.map(mapGame);
+        setGames(mappedGames);
+        writeCachedSharedArenaState({
+          ...readCachedSharedArenaState(),
+          games: mappedGames,
+        });
+      }
+      if (incoming.announcement && typeof incoming.announcement === 'object') {
+        localAdminAnnounceOverrideRef.current = false;
+        const created = mapAnnouncement(incoming.announcement);
+        if (created.id && created.title && created.message) {
+          setAnnouncements((prev) => {
+            const deduped = prev.filter((entry) => entry.id !== created.id);
+            const next = [created, ...deduped].slice(0, 6);
+            writeCachedSharedArenaState({
+              ...readCachedSharedArenaState(),
+              announcements: next,
+            });
+            return next;
+          });
+        }
+      }
+      if (!edgeOutdatedRef.current && (!incoming.games || !incoming.announcement)) {
+        void refreshArenaDataRef.current(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!user) return undefined;
@@ -1660,26 +1716,61 @@ export default function App() {
     document.addEventListener('visibilitychange', handleVisibleOrFocus);
     window.addEventListener('focus', handleVisibleOrFocus);
 
-    let channel: BroadcastChannel | null = null;
+    let localChannel: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== 'undefined') {
       try {
-        channel = new BroadcastChannel('arena-state-sync');
-        channel.onmessage = () => {
-          localAdminGameOverrideRef.current = false;
-          localAdminAnnounceOverrideRef.current = false;
-          void refreshArenaDataRef.current(false);
+        localChannel = new BroadcastChannel('arena-state-sync');
+        localChannel.onmessage = (event: MessageEvent<unknown>) => {
+          applyBroadcastPayload(event.data);
         };
       } catch {
-        channel = null;
+        localChannel = null;
       }
+    }
+
+    let fallbackSyncTimer: number | null = null;
+    if (supabase && !useLocalBackend) {
+      const client = supabase;
+      const channel = client.channel('arena-global-sync', {
+        config: { broadcast: { self: false } },
+      });
+      realtimeChannelRef.current = channel;
+      channel
+        .on('broadcast', { event: 'arena-sync' }, (envelope) => {
+          applyBroadcastPayload(envelope.payload);
+        })
+        .subscribe((status) => {
+          realtimeSubscribedRef.current = status === 'SUBSCRIBED';
+          if (status === 'SUBSCRIBED') {
+            lastArenaSyncAtRef.current = Date.now();
+          }
+        });
+
+      fallbackSyncTimer = window.setInterval(() => {
+        if (
+          !realtimeSubscribedRef.current &&
+          document.visibilityState === 'visible' &&
+          !isSupabaseInCooldown()
+        ) {
+          syncArenaIfStale(20000);
+        }
+      }, 20000);
     }
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibleOrFocus);
       window.removeEventListener('focus', handleVisibleOrFocus);
-      channel?.close();
+      localChannel?.close();
+      if (fallbackSyncTimer !== null) {
+        window.clearInterval(fallbackSyncTimer);
+      }
+      realtimeSubscribedRef.current = false;
+      if (realtimeChannelRef.current && supabase) {
+        void supabase.removeChannel(realtimeChannelRef.current);
+      }
+      realtimeChannelRef.current = null;
     };
-  }, [user, syncArenaIfStale]);
+  }, [user, useLocalBackend, syncArenaIfStale, applyBroadcastPayload]);
 
   useEffect(() => {
     if (!user || !teamInfo || !activeCase || page !== 'Investigation') {
@@ -1908,12 +1999,9 @@ export default function App() {
 
   const activeLiveGame = games.find((game) => game.status === 'live') || null;
   const hasLiveEvent = Boolean(activeLiveGame);
-  const isGamePaused = !hasLiveEvent && games.some((game) => game.status === 'paused');
-  const isGameEnded =
-    !hasLiveEvent &&
-    !isGamePaused &&
-    games.length > 0 &&
-    games.every((game) => game.status === 'ended');
+  const latestGame = games[0] || null;
+  const isGamePaused = !hasLiveEvent && latestGame?.status === 'paused';
+  const isGameEnded = !hasLiveEvent && !isGamePaused && latestGame?.status === 'ended';
 
   const clearIncompleteLocalTimers = useCallback((teamId?: string | null) => {
     if (teamId) {
@@ -3493,6 +3581,7 @@ export default function App() {
             {page === 'Admin' && (
               <AdminView
                 admin={admin}
+                usingSupabase={Boolean(supabase) && !useLocalBackend}
                 hasLiveEvent={hasLiveEvent}
                 isGamePaused={isGamePaused}
                 isGameEnded={isGameEnded}
@@ -3509,6 +3598,25 @@ export default function App() {
                 refreshArenaData={refreshArenaData}
                 edgeOutdated={edgeOutdated}
                 onNewGameCreated={() => clearIncompleteLocalTimers(teamInfo?.id)}
+                onAdminStateSync={(syncedGames, syncedAnnouncements) => {
+                  if (Array.isArray(syncedGames) && !localAdminGameOverrideRef.current) {
+                    setGames(syncedGames);
+                    writeCachedSharedArenaState({
+                      ...readCachedSharedArenaState(),
+                      games: syncedGames,
+                    });
+                  }
+                  if (
+                    Array.isArray(syncedAnnouncements) &&
+                    !localAdminAnnounceOverrideRef.current
+                  ) {
+                    setAnnouncements(syncedAnnouncements);
+                    writeCachedSharedArenaState({
+                      ...readCachedSharedArenaState(),
+                      announcements: syncedAnnouncements,
+                    });
+                  }
+                }}
                 onGamesUpdated={(nextGames) => {
                   localAdminGameOverrideRef.current = true;
                   setGames(nextGames);
@@ -3516,7 +3624,7 @@ export default function App() {
                     ...readCachedSharedArenaState(),
                     games: nextGames,
                   });
-                  broadcastArenaSync();
+                  broadcastArenaSync({ games: nextGames });
                 }}
                 onAnnouncementPublished={(created) => {
                   localAdminAnnounceOverrideRef.current = true;
@@ -3529,7 +3637,7 @@ export default function App() {
                     });
                     return next;
                   });
-                  broadcastArenaSync();
+                  broadcastArenaSync({ announcement: created });
                 }}
               />
             )}
@@ -4935,7 +5043,7 @@ function InvestigationView({
                       const EvidenceTypeIcon = evidenceIconForType(item.type);
                       return (
                         <div
-                          key={item.title}
+                          key={`${activeCase.id}-ev-${index}`}
                           role="button"
                           tabIndex={0}
                           aria-pressed={picked}
@@ -5440,6 +5548,7 @@ function HistoryView({
 
 function AdminView({
   admin,
+  usingSupabase,
   hasLiveEvent,
   isGamePaused,
   isGameEnded,
@@ -5456,10 +5565,12 @@ function AdminView({
   refreshArenaData,
   edgeOutdated,
   onNewGameCreated,
+  onAdminStateSync,
   onGamesUpdated,
   onAnnouncementPublished,
 }: {
   admin: boolean;
+  usingSupabase: boolean;
   hasLiveEvent: boolean;
   isGamePaused: boolean;
   isGameEnded: boolean;
@@ -5476,6 +5587,7 @@ function AdminView({
   refreshArenaData: (explicit?: boolean) => Promise<void>;
   edgeOutdated: boolean;
   onNewGameCreated: () => void;
+  onAdminStateSync: (games?: GameLobby[], announcements?: AnnouncementItem[]) => void;
   onGamesUpdated: (games: GameLobby[]) => void;
   onAnnouncementPublished: (item: AnnouncementItem) => void;
 }) {
@@ -5485,6 +5597,10 @@ function AdminView({
   const [confirmPauseOpen, setConfirmPauseOpen] = useState(false);
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
   const [announceBusy, setAnnounceBusy] = useState(false);
+  const [adminActionError, setAdminActionError] = useState('');
+  const [announceFeedback, setAnnounceFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null
+  );
   const [passcode, setPasscode] = useState('');
   const [unlockBusy, setUnlockBusy] = useState(false);
   const [unlockError, setUnlockError] = useState('');
@@ -5568,12 +5684,17 @@ function AdminView({
   }, [confirmPauseOpen, confirmEndOpen]);
 
   const handleAdminError = useCallback(
-    (error: unknown, fallback: string) => {
+    (error: unknown, fallback: string, inlineTarget: 'launch' | 'announce' = 'launch') => {
       const msg = error instanceof Error ? error.message : fallback;
       if (msg.includes('Administrator access required')) {
         lockAdmin();
         setNotice('Admin session expired. Please unlock again with your passcode.');
         return;
+      }
+      if (inlineTarget === 'launch') {
+        setAdminActionError(msg);
+      } else {
+        setAnnounceFeedback({ type: 'err', text: msg });
       }
       setNotice(msg);
     },
@@ -5586,10 +5707,20 @@ function AdminView({
       const result = await invoke<{
         teams?: AdminTeamSummary[];
         rankings?: Record<string, unknown>[];
+        games?: Record<string, unknown>[];
+        announcements?: Record<string, unknown>[];
       }>('adminListTeams', {});
       setTeams(result.teams || []);
       if (Array.isArray(result.rankings)) {
         onAdminRankings(result.rankings.map(mapRanking));
+      }
+      if (Array.isArray(result.games) || Array.isArray(result.announcements)) {
+        onAdminStateSync(
+          Array.isArray(result.games) ? result.games.map(mapGame) : undefined,
+          Array.isArray(result.announcements)
+            ? result.announcements.map(mapAnnouncement)
+            : undefined
+        );
       }
       setTeamsError('');
     } catch (error) {
@@ -5599,7 +5730,7 @@ function AdminView({
     } finally {
       setTeamsSyncing(false);
     }
-  }, [invoke, handleAdminError, onAdminRankings]);
+  }, [invoke, handleAdminError, onAdminRankings, onAdminStateSync]);
 
   const refreshAdminBoard = useCallback(async (explicit = false) => {
     await Promise.all([loadTeams(), refreshArenaData(explicit)]);
@@ -5645,7 +5776,7 @@ function AdminView({
 
     const canUpdateExisting =
       existingNonEnded &&
-      (!supabase || UUID_PATTERN.test(existingNonEnded.id));
+      (!usingSupabase || UUID_PATTERN.test(existingNonEnded.id));
 
     let updatedExisting = false;
     if (canUpdateExisting && existingNonEnded) {
@@ -5657,22 +5788,35 @@ function AdminView({
           name: gameTitle,
         });
         if (Array.isArray(response?.games)) {
-          onGamesUpdated(response.games.map(mapGame));
+          const mapped = response.games.map(mapGame);
+          const matchedLive = mapped.find((g) => g.status === 'live');
+          const liveMinutes = matchedLive ? parseDurationMinutesFromGame(matchedLive) : null;
+          if (matchedLive && liveMinutes === mins) {
+            onGamesUpdated(mapped);
+            updatedExisting = true;
+          }
         } else {
-          onGamesUpdated(
-            games.map((game) =>
-              game.id === existingNonEnded.id
-                ? { ...game, status: 'live', name: gameTitle, durationMinutes: mins }
-                : game.status !== 'ended'
-                ? { ...game, status: 'ended' }
-                : game
-            )
-          );
+          const needsNameChange = parseDurationMinutesFromGame(existingNonEnded) !== mins;
+          if (!needsNameChange) {
+            onGamesUpdated(
+              games.map((game) =>
+                game.id === existingNonEnded.id
+                  ? { ...game, status: 'live', name: gameTitle, durationMinutes: mins }
+                  : game.status !== 'ended'
+                  ? { ...game, status: 'ended' }
+                  : game
+              )
+            );
+            updatedExisting = true;
+          }
         }
-        updatedExisting = true;
       } catch (err) {
         const msg = (err instanceof Error ? err.message : '').toLowerCase();
-        if (!msg.includes('invalid game id') && !msg.includes('not found')) {
+        if (
+          !msg.includes('invalid game id') &&
+          !msg.includes('not found') &&
+          !msg.includes('invalid input syntax')
+        ) {
           throw err;
         }
       }
@@ -5713,27 +5857,43 @@ function AdminView({
 
   const toggleArenaLaunch = async () => {
     setLaunchBusy(true);
+    setAdminActionError('');
     try {
       if (hasLiveEvent) {
         const liveGames = games.filter((game) => game.status === 'live');
+        const targetLiveGames = usingSupabase
+          ? liveGames.filter((game) => UUID_PATTERN.test(game.id))
+          : liveGames;
         let latestGames: Record<string, unknown>[] | undefined;
-        if (liveGames.length > 0) {
-          const responses = await Promise.all(
-            liveGames.map((game, idx) =>
-              invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
-                gameId: game.id,
-                status: 'paused',
-                applyToAll: idx === 0,
-              })
-            )
+        if (targetLiveGames.length > 0) {
+          const response = await invoke<{ games?: Record<string, unknown>[] }>(
+            'adminSetGameStatus',
+            {
+              gameId: targetLiveGames[0].id,
+              status: 'paused',
+              applyToAll: true,
+            }
           );
-          latestGames = responses.find((res) => Array.isArray(res?.games))?.games;
+          latestGames = response?.games;
+          if (!Array.isArray(latestGames) && targetLiveGames.length > 1) {
+            await Promise.all(
+              targetLiveGames.slice(1).map((extra) =>
+                invoke('adminSetGameStatus', {
+                  gameId: extra.id,
+                  status: 'paused',
+                })
+              )
+            );
+          }
         } else {
-          const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
-            gameId: '*',
-            status: 'paused',
-            applyToAll: true,
-          });
+          const response = await invoke<{ games?: Record<string, unknown>[] }>(
+            'adminSetGameStatus',
+            {
+              gameId: '*',
+              status: 'paused',
+              applyToAll: true,
+            }
+          );
           latestGames = response?.games;
         }
         if (Array.isArray(latestGames)) {
@@ -5745,7 +5905,7 @@ function AdminView({
             )
           );
         }
-        setNotice('Game paused. Case files are now hidden from participants.');
+        setNotice('Game paused. Case files are now hidden from all participants.');
       } else {
         const mins = clampGameDurationMinutes(durationInput, configuredGameMinutes);
         await applyGameDurationAndGoLive(
@@ -5755,9 +5915,11 @@ function AdminView({
             : 'Game started ({mins} min)! All 30 case files are now unlocked for participants.'
         );
       }
-      await refreshArenaData();
+      if (!edgeOutdated) {
+        await refreshArenaData();
+      }
     } catch (error) {
-      handleAdminError(error, 'Unable to update game launch state.');
+      handleAdminError(error, 'Unable to update game launch state.', 'launch');
     } finally {
       setLaunchBusy(false);
     }
@@ -5765,26 +5927,42 @@ function AdminView({
 
   const endArenaGame = async () => {
     setLaunchBusy(true);
+    setAdminActionError('');
     try {
       const activeGames = games.filter((game) => game.status !== 'ended');
+      const targetActiveGames = usingSupabase
+        ? activeGames.filter((game) => UUID_PATTERN.test(game.id))
+        : activeGames;
       let latestGames: Record<string, unknown>[] | undefined;
-      if (activeGames.length > 0) {
-        const responses = await Promise.all(
-          activeGames.map((game, idx) =>
-            invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
-              gameId: game.id,
-              status: 'ended',
-              applyToAll: idx === 0,
-            })
-          )
+      if (targetActiveGames.length > 0) {
+        const response = await invoke<{ games?: Record<string, unknown>[] }>(
+          'adminSetGameStatus',
+          {
+            gameId: targetActiveGames[0].id,
+            status: 'ended',
+            applyToAll: true,
+          }
         );
-        latestGames = responses.find((res) => Array.isArray(res?.games))?.games;
+        latestGames = response?.games;
+        if (!Array.isArray(latestGames) && targetActiveGames.length > 1) {
+          await Promise.all(
+            targetActiveGames.slice(1).map((extra) =>
+              invoke('adminSetGameStatus', {
+                gameId: extra.id,
+                status: 'ended',
+              })
+            )
+          );
+        }
       } else {
-        const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
-          gameId: '*',
-          status: 'ended',
-          applyToAll: true,
-        });
+        const response = await invoke<{ games?: Record<string, unknown>[] }>(
+          'adminSetGameStatus',
+          {
+            gameId: '*',
+            status: 'ended',
+            applyToAll: true,
+          }
+        );
         latestGames = response?.games;
       }
       if (Array.isArray(latestGames)) {
@@ -5792,28 +5970,34 @@ function AdminView({
       } else {
         onGamesUpdated(games.map((game) => ({ ...game, status: 'ended' })));
       }
-      setNotice('Game ended. All case files are closed and standings are finalized.');
-      await refreshArenaData();
+      setNotice('Game ended across all participants. Standings are finalized.');
+      if (!edgeOutdated) {
+        await refreshArenaData();
+      }
     } catch (error) {
-      handleAdminError(error, 'Unable to end the game.');
+      handleAdminError(error, 'Unable to end the game.', 'launch');
     } finally {
       setLaunchBusy(false);
     }
   };
 
-  const hasEndableGame = games.some((game) => game.status !== 'ended');
+  const hasEndableGame =
+    hasLiveEvent || isGamePaused || Boolean(games[0] && games[0].status !== 'ended');
 
   const updateLiveDuration = async () => {
     const mins = clampGameDurationMinutes(durationInput, configuredGameMinutes);
     setLaunchBusy(true);
+    setAdminActionError('');
     try {
       await applyGameDurationAndGoLive(
         mins,
         'Total game time updated to {mins} minutes across all connected participants.'
       );
-      await refreshArenaData();
+      if (!edgeOutdated) {
+        await refreshArenaData();
+      }
     } catch (error) {
-      handleAdminError(error, 'Unable to update total game time.');
+      handleAdminError(error, 'Unable to update total game time.', 'launch');
     } finally {
       setLaunchBusy(false);
     }
@@ -5828,6 +6012,7 @@ function AdminView({
     const trimmedMessage = announcement.message.trim();
     if (!trimmedTitle || !trimmedMessage) return;
     setAnnounceBusy(true);
+    setAnnounceFeedback(null);
     try {
       const response = await invoke<Record<string, unknown>>('adminAnnounce', {
         title: trimmedTitle,
@@ -5846,10 +6031,16 @@ function AdminView({
             };
       onAnnouncementPublished(mapAnnouncement(rawCreated));
       setAnnouncement({ title: '', message: '' });
+      setAnnounceFeedback({
+        type: 'ok',
+        text: 'Announcement published and broadcast to all connected participants.',
+      });
       setNotice('Announcement published.');
-      await refreshArenaData();
+      if (!edgeOutdated) {
+        await refreshArenaData();
+      }
     } catch (error) {
-      handleAdminError(error, 'Unable to publish announcement.');
+      handleAdminError(error, 'Unable to publish announcement.', 'announce');
     } finally {
       setAnnounceBusy(false);
     }
@@ -6024,6 +6215,12 @@ function AdminView({
               </button>
             )}
           </div>
+          {adminActionError && (
+            <p className="auth-error">
+              <ShieldAlert size={14} />
+              <span>{adminActionError}</span>
+            </p>
+          )}
         </div>
       </div>
 
@@ -6274,6 +6471,11 @@ function AdminView({
               <span>{announceBusy ? 'Publishing...' : 'Publish announcement'}</span>
               <Send size={14} />
             </button>
+            {announceFeedback && (
+              <p className={announceFeedback.type === 'err' ? 'auth-error' : 'muted-copy'}>
+                {announceFeedback.text}
+              </p>
+            )}
           </form>
         </section>
       </div>
