@@ -332,7 +332,7 @@ async function syncSupabaseTeamForPlayer(
 function maxCaseScoreById(caseId: string): number {
   const num = Number(caseId.replace(/\D+/g, ''));
   if (num >= 1 && num <= 5) return 50;
-  if (num >= 6 && num <= 15) return 75;
+  if (num >= 6 && num <= 25) return 75;
   return 100;
 }
 
@@ -498,10 +498,11 @@ async function startServer() {
       return;
     }
 
+    const hasLiveGame = db.games.some((entry) => entry.status === 'live');
     res.json({
       session: {
         ...session,
-        elapsedSeconds: Math.max(0, Math.floor((Date.now() - session.startedAt) / 1000)),
+        elapsedSeconds: getSessionElapsedSeconds(session, hasLiveGame),
       },
     });
   });
@@ -1187,7 +1188,7 @@ async function startServer() {
         db.announcements.unshift(announcement);
         await persistDb(db);
         broadcastEvent('state', buildPublicState(db, false));
-        res.json(announcement);
+        res.json({ ok: true, ...announcement, announcement });
         return;
       }
 

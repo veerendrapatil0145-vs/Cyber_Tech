@@ -19,7 +19,8 @@ const authClient = createClient(supabaseUrl, anonKey, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
 
-const sql = neon(Deno.env.get('NEON_DATABASE_URL')!);
+const neonDatabaseUrl = Deno.env.get('NEON_DATABASE_URL') || '';
+const sqlClient = neonDatabaseUrl ? neon(neonDatabaseUrl) : null;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -565,6 +566,14 @@ Deno.serve(async (req) => {
   }
 
   try {
+    if (!sqlClient) {
+      return json(
+        { error: 'NEON_DATABASE_URL secret is not configured in Supabase Edge Function secrets.' },
+        500
+      );
+    }
+    const sql = sqlClient;
+
     const authHeader = req.headers.get('Authorization') || '';
     const jwt = authHeader.replace(/^Bearer\s+/i, '').trim();
     if (!jwt) {
@@ -687,6 +696,26 @@ Deno.serve(async (req) => {
       const name = String(payload.name || '').trim();
       if (name.length < 2 || name.length > 30) {
         return json({ error: 'Team name must be between 2 and 30 characters.' }, 400);
+      }
+
+      const existingMembership = await sql`
+        SELECT id, name, created_at
+        FROM public.teams
+        WHERE ${user.id}::uuid = ANY(member_ids)
+        LIMIT 1
+      `;
+      if (existingMembership[0]) {
+        const existingTeam = existingMembership[0];
+        const slotRows = await sql`
+          SELECT COUNT(*)::int AS slot
+          FROM public.teams
+          WHERE created_at < ${existingTeam.created_at}
+        `;
+        return json({
+          id: existingTeam.id,
+          name: existingTeam.name,
+          slot: slotRows[0]?.slot ?? 0,
+        });
       }
 
       let team: Record<string, unknown>;
@@ -893,6 +922,31 @@ Deno.serve(async (req) => {
       const team = teamRows[0];
       if (!team) return json({ error: 'Team membership required.' }, 403);
 
+      const existingRankRows = await sql`
+        SELECT score, elapsed_seconds, case_scores
+        FROM public.rankings
+        WHERE team_id = ${team.id}::uuid
+        LIMIT 1
+      `;
+      const existingRank = existingRankRows[0];
+      const existingCompacted = compactCaseScores(existingRank?.case_scores);
+      if (Object.hasOwn(existingCompacted, caseId)) {
+        const existingResult = existingCompacted[caseId];
+        const existingScore = Number(existingRank?.score || 0);
+        const existingElapsed = Number(existingRank?.elapsed_seconds || 0);
+        const rankRows = await sql`
+          SELECT (COUNT(*)::int + 1) AS rank
+          FROM public.rankings
+          WHERE score > ${existingScore}
+             OR (score = ${existingScore} AND elapsed_seconds < ${existingElapsed})
+        `;
+        return json({
+          ...existingResult,
+          rank: Number(rankRows[0]?.rank ?? 1),
+          message: 'This case was already closed by your team. Returning verified result.',
+        });
+      }
+
       const sessionRows = await sql`
         SELECT id, hints_used, started_at
         FROM public.sessions
@@ -906,9 +960,13 @@ Deno.serve(async (req) => {
           ? Math.max(0, Math.min(key.maxHints ?? 2, Math.round(payload.hintsUsed)))
           : 0;
       const hintsUsed = Math.max(Number(session?.hints_used || 0), clientHints);
+      const clientElapsed =
+        typeof payload.elapsedSeconds === 'number' && Number.isFinite(payload.elapsedSeconds)
+          ? Math.max(1, Math.min(10800, Math.round(payload.elapsedSeconds)))
+          : 60;
       const elapsedSeconds = session
         ? Math.max(1, Math.floor((Date.now() - new Date(String(session.started_at)).getTime()) / 1000))
-        : 60;
+        : clientElapsed;
       const timelineOrder = Array.isArray(payload.timelineOrder) ? payload.timelineOrder : [];
       const reportText = typeof payload.report === 'string' ? payload.report : '';
       const totalSteps = key.correctTimeline.length;
@@ -974,16 +1032,8 @@ Deno.serve(async (req) => {
         submittedAt: new Date().toISOString(),
       };
 
-      const existingRankRows = await sql`
-        SELECT case_scores
-        FROM public.rankings
-        WHERE team_id = ${team.id}::uuid
-        LIMIT 1
-      `;
-      const existingRank = existingRankRows[0];
-
       const caseScores = {
-        ...compactCaseScores(existingRank?.case_scores),
+        ...existingCompacted,
         [caseId]: storedCaseRecord,
       };
       const totalScore = Math.round(
@@ -1036,12 +1086,20 @@ Deno.serve(async (req) => {
         `;
       }
 
+      const rankRows = await sql`
+        SELECT (COUNT(*)::int + 1) AS rank
+        FROM public.rankings
+        WHERE score > ${totalScore}
+           OR (score = ${totalScore} AND elapsed_seconds < ${totalElapsed})
+      `;
+
       const message = hasTimeline
         ? `Sequence ${sequenceScore}/50 (${timelineMatches}/${totalSteps} × ${perStepLabel} pts) + Summary ${summaryEval.summaryScore}/50.`
         : `Answer summary ${summaryEval.summaryScore}/${summaryMax} (No timeline required for this case).`;
 
       return json({
         ...storedCaseRecord,
+        rank: Number(rankRows[0]?.rank ?? 1),
         explanations,
         message,
       });

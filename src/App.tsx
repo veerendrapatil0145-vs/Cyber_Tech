@@ -394,10 +394,15 @@ function EvidenceQrActionBar({
   const handleCopy = (event: React.MouseEvent) => {
     event.stopPropagation();
     if (!displayPayload) return;
-    void navigator.clipboard?.writeText(displayPayload).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    });
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard
+        .writeText(displayPayload)
+        .then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1600);
+        })
+        .catch(() => {});
+    }
   };
 
   return (
@@ -785,7 +790,7 @@ interface CachedSharedArenaState {
 const NAV_STORAGE_KEY = 'arena-nav-state';
 const TEAM_CACHE_STORAGE_KEY = 'arena-team-cache';
 const ARENA_SHARED_CACHE_KEY = 'arena-shared-cache';
-const SESSION_HYDRATED_KEY = 'arena-session-hydrated';
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function readCachedTeamRecord(): CachedTeamRecord | null {
   if (typeof window === 'undefined') return null;
@@ -1121,6 +1126,7 @@ export default function App() {
   const edgeOutdatedRef = useRef(false);
   const localAdminGameOverrideRef = useRef(false);
   const localAdminAnnounceOverrideRef = useRef(false);
+  const lastArenaSyncAtRef = useRef<number>(0);
   const lastAlertedAnnouncementKeyRef = useRef<string>('');
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
@@ -1320,6 +1326,9 @@ export default function App() {
 
   const fetchSharedServerState = useCallback(async () => {
     if (!user) return;
+    if (supabase && !useLocalBackend && !localBackendRef.current && !serverCaseModeRef.current) {
+      return;
+    }
     try {
       const stateHeaders: Record<string, string> = { 'x-arena-player': user.id };
       if (adminToken) {
@@ -1346,11 +1355,12 @@ export default function App() {
     } catch {
       // Keep existing shared server fallback rankings if offline.
     }
-  }, [user, adminToken, supabaseAccessToken, admin]);
+  }, [user, adminToken, supabaseAccessToken, admin, useLocalBackend]);
 
   const refreshArenaData = useCallback(
     async (explicit = false) => {
       if (!user) return;
+      lastArenaSyncAtRef.current = Date.now();
       if (!supabase || useLocalBackend || localBackendRef.current) {
         try {
           const stateHeaders: Record<string, string> = { 'x-arena-player': user.id };
@@ -1461,8 +1471,12 @@ export default function App() {
           });
           return;
         } catch (edgeErr) {
-          const edgeMsg = edgeErr instanceof Error ? edgeErr.message : '';
-          if (!edgeMsg.includes('Unknown action')) {
+          const edgeMsg = (edgeErr instanceof Error ? edgeErr.message : '').toLowerCase();
+          const isUnsupportedAction =
+            edgeMsg.includes('unknown action') ||
+            edgeMsg.includes('administrator access required') ||
+            edgeMsg.includes('not found');
+          if (!isUnsupportedAction) {
             throw edgeErr;
           }
           edgeOutdatedRef.current = true;
@@ -1580,11 +1594,24 @@ export default function App() {
           if (typeof payload.myRank === 'number') {
             setServerMyRank(payload.myRank);
           }
-          setGames((payload.games || []).map(mapGame));
-          setAnnouncements((payload.announcements || []).map(mapAnnouncement));
+          const nextGames = (payload.games || []).map(mapGame);
+          const nextAnnouncements = (payload.announcements || []).map(mapAnnouncement);
+          setGames(nextGames);
+          setAnnouncements(nextAnnouncements);
           if (typeof payload.stats?.registered_teams === 'number') {
             setRegisteredCount(payload.stats.registered_teams);
           }
+          writeCachedSharedArenaState({
+            ...readCachedSharedArenaState(),
+            games: nextGames,
+            announcements: nextAnnouncements,
+            ...(typeof payload.stats?.registered_teams === 'number'
+              ? { registeredCount: payload.stats.registered_teams }
+              : {}),
+            ...(Array.isArray(payload.rankings)
+              ? { leaderboard: payload.rankings.map(mapRanking) }
+              : {}),
+          });
         } catch {
           // Ignore malformed stream events.
         }
@@ -1602,6 +1629,57 @@ export default function App() {
     void refreshArenaDataRef.current();
     return undefined;
   }, [user, useLocalBackend]);
+
+  const syncArenaIfStale = useCallback(
+    (minIntervalMs = 8000) => {
+      if (!user || isSupabaseInCooldown()) return;
+      if (Date.now() - lastArenaSyncAtRef.current < minIntervalMs) return;
+      void refreshArenaDataRef.current(false);
+    },
+    [user]
+  );
+
+  const broadcastArenaSync = useCallback(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    try {
+      const channel = new BroadcastChannel('arena-state-sync');
+      channel.postMessage({ type: 'refresh', at: Date.now() });
+      channel.close();
+    } catch {
+      // Ignore BroadcastChannel errors in restricted contexts.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!user) return undefined;
+    const handleVisibleOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncArenaIfStale(6000);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibleOrFocus);
+    window.addEventListener('focus', handleVisibleOrFocus);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('arena-state-sync');
+        channel.onmessage = () => {
+          localAdminGameOverrideRef.current = false;
+          localAdminAnnounceOverrideRef.current = false;
+          void refreshArenaDataRef.current(false);
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibleOrFocus);
+      window.removeEventListener('focus', handleVisibleOrFocus);
+      channel?.close();
+    };
+  }, [user, syncArenaIfStale]);
 
   useEffect(() => {
     if (!user || !teamInfo || !activeCase || page !== 'Investigation') {
@@ -1651,9 +1729,6 @@ export default function App() {
         return callLocalArena<T>(name, data);
       }
       if (isSupabaseInCooldown()) {
-        if (await activateLocalBackend()) {
-          return callLocalArena<T>(name, data);
-        }
         throw new Error('Database is temporarily busy. Please try again in a few seconds.');
       }
 
@@ -1697,28 +1772,22 @@ export default function App() {
           }
         }
         const detailMessage = parsedBody?.error || parsedBody?.message || error.message || '';
-        const edgeUnavailable =
+        const transientFailure =
           !errorContext ||
           error.name === 'FunctionsFetchError' ||
           error.message.includes('Failed to send a request to the Edge Function') ||
-          (errorContext.status === 404 && !parsedBody?.error) ||
           errorContext.status === 429 ||
-          errorContext.status >= 500 ||
-          parsedBody?.code === 'NOT_FOUND' ||
-          detailMessage.includes("Could not find the table 'public.teams'");
+          errorContext.status >= 500;
 
-        if (edgeUnavailable || errorContext?.status === 429) {
+        if (transientFailure) {
           recordSupabaseFailure(detailMessage || error.message);
         }
-        if (edgeUnavailable && (await activateLocalBackend())) {
-          return callLocalArena<T>(name, data);
-        }
-        throw new Error(detailMessage);
+        throw new Error(detailMessage || 'Unable to reach arena server.');
       }
       resetSupabaseBackoff();
       return response as T;
     },
-    [activateLocalBackend, callLocalArena, adminToken]
+    [callLocalArena, adminToken]
   );
 
   const invokeRef = useRef(invoke);
@@ -2534,6 +2603,7 @@ export default function App() {
         accumulatedSeconds: 0,
         runningSince: hasLiveEvent ? Date.now() : null,
         gameId: activeLiveGame?.id ?? null,
+        ended: false,
       };
       localStorage.setItem(`arena-game-clock-${teamInfo.id}`, JSON.stringify(nextClock));
       localStorage.removeItem(`arena-game-start-${teamInfo.id}`);
@@ -2947,11 +3017,7 @@ export default function App() {
       localStorage.removeItem(TEAM_CACHE_STORAGE_KEY);
       localStorage.removeItem(NAV_STORAGE_KEY);
       localStorage.removeItem(ARENA_SHARED_CACHE_KEY);
-      try {
-        sessionStorage.removeItem(SESSION_HYDRATED_KEY);
-      } catch {
-        // Ignore sessionStorage restrictions.
-      }
+      lastArenaSyncAtRef.current = 0;
       setLocalRankings({});
       setServerRankings([]);
       setServerMyRank(null);
@@ -3107,6 +3173,9 @@ export default function App() {
         '',
         targetHash
       );
+    }
+    if (label === 'Play Investigation' || label === 'Dashboard' || label === 'Home' || label === 'Admin') {
+      syncArenaIfStale(hasLiveEvent ? 12000 : 4000);
     }
   };
 
@@ -3447,6 +3516,7 @@ export default function App() {
                     ...readCachedSharedArenaState(),
                     games: nextGames,
                   });
+                  broadcastArenaSync();
                 }}
                 onAnnouncementPublished={(created) => {
                   localAdminAnnounceOverrideRef.current = true;
@@ -3459,6 +3529,7 @@ export default function App() {
                     });
                     return next;
                   });
+                  broadcastArenaSync();
                 }}
               />
             )}
@@ -5572,27 +5643,42 @@ function AdminView({
       games.find((game) => game.status !== 'ended') ||
       null;
 
-    if (existingNonEnded) {
-      const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
-        gameId: existingNonEnded.id,
-        status: 'live',
-        durationMinutes: mins,
-        name: gameTitle,
-      });
-      if (Array.isArray(response?.games)) {
-        onGamesUpdated(response.games.map(mapGame));
-      } else {
-        onGamesUpdated(
-          games.map((game) =>
-            game.id === existingNonEnded.id
-              ? { ...game, status: 'live', name: gameTitle, durationMinutes: mins }
-              : game.status !== 'ended'
-              ? { ...game, status: 'ended' }
-              : game
-          )
-        );
+    const canUpdateExisting =
+      existingNonEnded &&
+      (!supabase || UUID_PATTERN.test(existingNonEnded.id));
+
+    let updatedExisting = false;
+    if (canUpdateExisting && existingNonEnded) {
+      try {
+        const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+          gameId: existingNonEnded.id,
+          status: 'live',
+          durationMinutes: mins,
+          name: gameTitle,
+        });
+        if (Array.isArray(response?.games)) {
+          onGamesUpdated(response.games.map(mapGame));
+        } else {
+          onGamesUpdated(
+            games.map((game) =>
+              game.id === existingNonEnded.id
+                ? { ...game, status: 'live', name: gameTitle, durationMinutes: mins }
+                : game.status !== 'ended'
+                ? { ...game, status: 'ended' }
+                : game
+            )
+          );
+        }
+        updatedExisting = true;
+      } catch (err) {
+        const msg = (err instanceof Error ? err.message : '').toLowerCase();
+        if (!msg.includes('invalid game id') && !msg.includes('not found')) {
+          throw err;
+        }
       }
-    } else {
+    }
+
+    if (!updatedExisting) {
       const created = await invoke<Record<string, unknown>>('adminCreateGame', {
         name: gameTitle,
         caseId: cases[0].id,
@@ -5966,9 +6052,10 @@ function AdminView({
         <div className="setup-callout">
           <ShieldAlert size={17} />
           <span>
-            Your deployed Supabase Edge Function <b>arena</b> does not have the latest Neon sync
-            actions yet. Redeploy <b>supabase/functions/arena/index.ts</b> so Pause, End Game, and
-            Announcements sync across all participant devices.
+            Your deployed Supabase Edge Function <b>arena</b> is still running an older version
+            without <b>getSharedState</b>. Redeploy <b>supabase/functions/arena/index.ts</b> in
+            Supabase so Start, Pause, End Game, and Announcements sync across all websites and
+            participant devices.
           </span>
         </div>
       )}
