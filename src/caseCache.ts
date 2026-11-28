@@ -1,6 +1,6 @@
 import { cases, type InvestigationCase } from './cases';
 
-const CASE_CACHE_VERSION = 'v5-2026-11-28-pdf-blanks';
+const CASE_CACHE_VERSION = 'v6-2026-11-28-manual-qr';
 const CASE_CACHE_STORAGE_KEY = `arena_cases_cache_${CASE_CACHE_VERSION}`;
 
 export interface CaseSummary {

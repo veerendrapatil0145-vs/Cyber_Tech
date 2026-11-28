@@ -15,10 +15,8 @@ import {
   Clock3,
   Code2,
   Compass,
-  Copy,
   CreditCard,
   Database,
-  ExternalLink,
   Eye,
   FileText,
   Fingerprint,
@@ -58,7 +56,6 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import type { User } from '@supabase/supabase-js';
-import jsQR from 'jsqr';
 import * as XLSX from 'xlsx';
 import heroForensicDeskImg from './assets/images/hero_cybersec_circuit_1795336448818.jpg';
 import authCampusArchiveImg from './assets/images/cybersec_light_canvas_1795336276523.jpg';
@@ -189,255 +186,6 @@ function evidenceIconForType(type: string) {
     return Terminal;
   }
   return ClipboardList;
-}
-
-const qrDecodeCache = new Map<string, string | null>();
-const qrDecodePending = new Map<string, Promise<string | null>>();
-
-function normalizeQrTargetUrl(raw?: string | null): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/\S*)?$/i.test(trimmed)) {
-    return `https://${trimmed}`;
-  }
-  return null;
-}
-
-async function decodeQrFromImageSrc(src: string): Promise<string | null> {
-  if (qrDecodeCache.has(src)) {
-    return qrDecodeCache.get(src) ?? null;
-  }
-  const existing = qrDecodePending.get(src);
-  if (existing) return existing;
-
-  const task = new Promise<string | null>((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = async () => {
-      try {
-        const naturalW = img.naturalWidth || img.width;
-        const naturalH = img.naturalHeight || img.height;
-        if (!naturalW || !naturalH) {
-          qrDecodeCache.set(src, null);
-          resolve(null);
-          return;
-        }
-        const maxDim = 960;
-        const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
-        const width = Math.max(1, Math.round(naturalW * scale));
-        const height = Math.max(1, Math.round(naturalH * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (ctx) {
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, width, height);
-          ctx.drawImage(img, 0, 0, width, height);
-          const imgData = ctx.getImageData(0, 0, width, height);
-          const decoded = jsQR(imgData.data, width, height, {
-            inversionAttempts: 'attemptBoth',
-          });
-          if (decoded?.data) {
-            const payload = decoded.data.trim();
-            qrDecodeCache.set(src, payload);
-            resolve(payload);
-            return;
-          }
-        }
-        const Detector = (
-          window as unknown as {
-            BarcodeDetector?: new (opts?: { formats?: string[] }) => {
-              detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
-            };
-          }
-        ).BarcodeDetector;
-        if (Detector) {
-          const detector = new Detector({ formats: ['qr_code'] });
-          const results = await detector.detect(img);
-          const rawValue = results.find((entry) => entry.rawValue)?.rawValue?.trim();
-          if (rawValue) {
-            qrDecodeCache.set(src, rawValue);
-            resolve(rawValue);
-            return;
-          }
-        }
-      } catch {
-        // Ignore decode errors on non-QR evidence photos.
-      }
-      qrDecodeCache.set(src, null);
-      resolve(null);
-    };
-    img.onerror = () => {
-      qrDecodeCache.set(src, null);
-      resolve(null);
-    };
-    img.src = src;
-  }).finally(() => {
-    qrDecodePending.delete(src);
-  });
-
-  qrDecodePending.set(src, task);
-  return task;
-}
-
-function useResolvedEvidenceLink(
-  imageSrc?: string,
-  explicitQrUrl?: string,
-  explicitExternalUrl?: string
-) {
-  const [decodedQr, setDecodedQr] = useState<string | null>(() =>
-    imageSrc && qrDecodeCache.has(imageSrc) ? qrDecodeCache.get(imageSrc) ?? null : null
-  );
-
-  useEffect(() => {
-    if (!imageSrc) {
-      setDecodedQr(null);
-      return undefined;
-    }
-    let cancelled = false;
-    void decodeQrFromImageSrc(imageSrc).then((value) => {
-      if (!cancelled) {
-        setDecodedQr(value);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [imageSrc]);
-
-  const rawPayload = decodedQr || explicitQrUrl || explicitExternalUrl || '';
-  const targetUrl =
-    normalizeQrTargetUrl(decodedQr) ||
-    normalizeQrTargetUrl(explicitQrUrl) ||
-    normalizeQrTargetUrl(explicitExternalUrl);
-  const displayPayload = targetUrl || rawPayload;
-  const isQrSource = Boolean(decodedQr || explicitQrUrl);
-
-  return { displayPayload, targetUrl, isQrSource };
-}
-
-function LinkifiedText({ text }: { text: string }) {
-  const parts = useMemo(() => {
-    const regex = /(https?:\/\/[^\s"'<>]+)/gi;
-    const tokens: Array<{ type: 'text' | 'url'; value: string }> = [];
-    let lastIndex = 0;
-    for (const match of text.matchAll(regex)) {
-      const idx = match.index ?? -1;
-      if (idx < 0) continue;
-      if (idx > lastIndex) {
-        tokens.push({ type: 'text', value: text.slice(lastIndex, idx) });
-      }
-      let rawUrl = match[0];
-      let trailing = '';
-      while (/[.,;:!?)]$/.test(rawUrl)) {
-        if (rawUrl.endsWith(')') && rawUrl.split('(').length >= rawUrl.split(')').length) {
-          break;
-        }
-        trailing = rawUrl.slice(-1) + trailing;
-        rawUrl = rawUrl.slice(0, -1);
-      }
-      tokens.push({ type: 'url', value: rawUrl });
-      if (trailing) {
-        tokens.push({ type: 'text', value: trailing });
-      }
-      lastIndex = idx + match[0].length;
-    }
-    if (lastIndex < text.length) {
-      tokens.push({ type: 'text', value: text.slice(lastIndex) });
-    }
-    return tokens;
-  }, [text]);
-
-  return (
-    <>
-      {parts.map((part, index) =>
-        part.type === 'url' ? (
-          <a
-            key={`${part.value}-${index}`}
-            href={part.value}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-evidence-link"
-            onClick={(event) => event.stopPropagation()}
-          >
-            {part.value}
-          </a>
-        ) : (
-          <span key={`t-${index}`}>{part.value}</span>
-        )
-      )}
-    </>
-  );
-}
-
-function EvidenceQrActionBar({
-  imageSrc,
-  qrUrl,
-  externalUrl,
-}: {
-  imageSrc?: string;
-  qrUrl?: string;
-  externalUrl?: string;
-}) {
-  const { displayPayload, targetUrl, isQrSource } = useResolvedEvidenceLink(
-    imageSrc,
-    qrUrl,
-    externalUrl
-  );
-  const [copied, setCopied] = useState(false);
-
-  if (!displayPayload && !targetUrl) return null;
-
-  const handleCopy = (event: React.MouseEvent) => {
-    event.stopPropagation();
-    if (!displayPayload) return;
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard
-        .writeText(displayPayload)
-        .then(() => {
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 1600);
-        })
-        .catch(() => {});
-    }
-  };
-
-  return (
-    <div
-      className="evidence-qr-bar"
-      onClick={(event) => event.stopPropagation()}
-      onKeyDown={(event) => event.stopPropagation()}
-    >
-      <div className="evidence-qr-badge" title={displayPayload}>
-        <QrCode size={13} />
-        <code>{displayPayload}</code>
-        <button
-          type="button"
-          className="evidence-qr-copy-btn"
-          onClick={handleCopy}
-          title="Copy decoded QR / link"
-        >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
-        </button>
-      </div>
-      {targetUrl && (
-        <a
-          href={targetUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="evidence-qr-link-btn"
-          onClick={(event) => event.stopPropagation()}
-        >
-          <ExternalLink size={13} />
-          <span>{isQrSource ? 'Open QR Link ↗' : 'Open Link ↗'}</span>
-        </a>
-      )}
-    </div>
-  );
 }
 
 const iconByName = {
@@ -4850,8 +4598,6 @@ function InvestigationView({
     src: string;
     title: string;
     detail: string;
-    qrUrl?: string;
-    externalUrl?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -5005,9 +4751,7 @@ function InvestigationView({
                 </div>
                 <div>
                   <div className="eyebrow">MISSION BRIEFING</div>
-                  <p>
-                    <LinkifiedText text={activeCase.briefing} />
-                  </p>
+                  <p>{activeCase.briefing}</p>
                   <small>
                     <Shield size={12} />
                     <span>{activeCase.incident}</span>
@@ -5066,9 +4810,7 @@ function InvestigationView({
                             </span>
                           </div>
                           <strong>{item.title}</strong>
-                          <p>
-                            <LinkifiedText text={item.detail} />
-                          </p>
+                          <p>{item.detail}</p>
                           {item.image && (
                             <div className="evidence-image-wrap">
                               <img
@@ -5086,8 +4828,6 @@ function InvestigationView({
                                     src: item.image!,
                                     title: item.title,
                                     detail: item.detail,
-                                    qrUrl: item.qrUrl,
-                                    externalUrl: item.externalUrl,
                                   });
                                 }}
                               >
@@ -5096,11 +4836,6 @@ function InvestigationView({
                               </button>
                             </div>
                           )}
-                          <EvidenceQrActionBar
-                            imageSrc={item.image}
-                            qrUrl={item.qrUrl}
-                            externalUrl={item.externalUrl}
-                          />
                           <span className="evidence-action">
                             {picked ? (
                               <>
@@ -5389,14 +5124,7 @@ function InvestigationView({
             <div className="image-lightbox-body">
               <img src={zoomedImage.src} alt={zoomedImage.title} />
             </div>
-            <EvidenceQrActionBar
-              imageSrc={zoomedImage.src}
-              qrUrl={zoomedImage.qrUrl}
-              externalUrl={zoomedImage.externalUrl}
-            />
-            <p className="image-lightbox-caption">
-              <LinkifiedText text={zoomedImage.detail} />
-            </p>
+            <p className="image-lightbox-caption">{zoomedImage.detail}</p>
           </div>
         </div>
       )}

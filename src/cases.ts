@@ -15,8 +15,6 @@ export interface CaseEvidence {
   title: string;
   detail: string;
   image?: string;
-  qrUrl?: string;
-  externalUrl?: string;
 }
 
 export interface CaseSuspect {
@@ -523,9 +521,8 @@ export const cases: InvestigationCase[] = [
         type: 'QR CODE',
         title: 'Evidence 1 — Crumpled Domino’s Bill QR Code',
         detail:
-          'Crumpled Domino’s bill QR slip dropped at the gate. Scan the QR code or click Open QR Link to inspect the receipt.',
+          'Crumpled Domino’s bill QR slip dropped at the gate. Scan the QR code to inspect the receipt.',
         image: case09QrImg,
-        qrUrl: 'https://qrto.org/ZpdjGK',
       },
     ],
     suspects: [
@@ -573,9 +570,8 @@ export const cases: InvestigationCase[] = [
         type: 'QR CODE',
         title: 'Evidence 1 — Lobby Drop-Box QR Clue',
         detail:
-          'Scan the QR code or open https://qrto.org/7oMrQu to inspect the station & locker verification clue.',
+          'Scan the QR code to inspect the station & locker verification clue.',
         image: case10QrImg,
-        qrUrl: 'https://qrto.org/7oMrQu',
       },
       {
         type: 'DROPPED ITEM',
@@ -633,9 +629,8 @@ export const cases: InvestigationCase[] = [
         type: 'QR CODE',
         title: 'Evidence 1 — Coordinate Puzzle & Find ME QR',
         detail:
-          'Image puzzle: "Find the city located approximately 16.18° North and 75.69° East. Identify the city and discover the PIN code of its Head Post Office." Scan the QR code or click Open QR Link.',
+          'Image puzzle: "Find the city located approximately 16.18° North and 75.69° East. Identify the city and discover the PIN code of its Head Post Office." Scan the QR code to inspect the clue.',
         image: case11QrImg,
-        qrUrl: 'https://qrto.org/YAEEMZ',
       },
     ],
     suspects: [],
@@ -1110,9 +1105,8 @@ export const cases: InvestigationCase[] = [
         type: 'QR CODE',
         title: 'Character-Shift Code & Verification QR',
         detail:
-          'Question: "Do not search for the password. Execute the logic, understand the character shift and reveal the secret." #include <stdio.h> int main() { char ch = \'C\'; printf("%c", ch + 2); return 0; } — Scan the QR code or click Open QR Link.',
+          'Question: "Do not search for the password. Execute the logic, understand the character shift and reveal the secret." #include <stdio.h> int main() { char ch = \'C\'; printf("%c", ch + 2); return 0; } — Scan the QR code to inspect the verification clue.',
         image: case20QrImg,
-        qrUrl: 'https://qrto.org/Zaba1H',
       },
     ],
     suspects: [
@@ -1263,7 +1257,6 @@ export const cases: InvestigationCase[] = [
         title: 'Shared Fake Form Link',
         detail:
           'Fake Form URL: https://forms.gle/hHv2jieMiiiDqzEa6 — verify the shared registration trap link and lookalike form warning.',
-        externalUrl: 'https://forms.gle/hHv2jieMiiiDqzEa6',
       },
       {
         type: 'TRACE LOG',
