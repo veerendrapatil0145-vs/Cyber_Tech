@@ -1117,6 +1117,10 @@ export default function App() {
   );
   const [announcementPopupOpen, setAnnouncementPopupOpen] = useState(false);
   const [popupAnnouncement, setPopupAnnouncement] = useState<AnnouncementItem | null>(null);
+  const [edgeOutdated, setEdgeOutdated] = useState(false);
+  const edgeOutdatedRef = useRef(false);
+  const localAdminGameOverrideRef = useRef(false);
+  const localAdminAnnounceOverrideRef = useRef(false);
   const lastAlertedAnnouncementKeyRef = useRef<string>('');
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
@@ -1417,6 +1421,11 @@ export default function App() {
             registeredCount?: number | null;
           }>('getSharedState', { teamId: teamInfo?.id || '' });
 
+          edgeOutdatedRef.current = false;
+          setEdgeOutdated(false);
+          localAdminGameOverrideRef.current = false;
+          localAdminAnnounceOverrideRef.current = false;
+
           let nextLeaderboard = initialSharedCacheRef.current.leaderboard;
           if (sharedPayload.myRanking) {
             const ownEntry = mapRanking(sharedPayload.myRanking);
@@ -1456,6 +1465,8 @@ export default function App() {
           if (!edgeMsg.includes('Unknown action')) {
             throw edgeErr;
           }
+          edgeOutdatedRef.current = true;
+          setEdgeOutdated(true);
           // Fall through to legacy Supabase direct query if Edge Function hasn't been redeployed yet.
         }
 
@@ -1496,8 +1507,8 @@ export default function App() {
         }
 
         let nextLeaderboard = initialSharedCacheRef.current.leaderboard;
-        let nextGames = initialSharedCacheRef.current.games;
-        let nextAnnouncements = initialSharedCacheRef.current.announcements;
+        let nextGames = readCachedSharedArenaState().games;
+        let nextAnnouncements = readCachedSharedArenaState().announcements;
         let nextRegisteredCount = initialSharedCacheRef.current.registeredCount;
 
         if (!myRankRes.error && myRankRes.data) {
@@ -1510,11 +1521,15 @@ export default function App() {
             return nextLeaderboard;
           });
         }
-        if (!gamesRes.error && (gamesRes.data || []).length > 0) {
+        if (!localAdminGameOverrideRef.current && !gamesRes.error && (gamesRes.data || []).length > 0) {
           nextGames = (gamesRes.data || []).map(mapGame);
           setGames(nextGames);
         }
-        if (!announcementsRes.error && (announcementsRes.data || []).length > 0) {
+        if (
+          !localAdminAnnounceOverrideRef.current &&
+          !announcementsRes.error &&
+          (announcementsRes.data || []).length > 0
+        ) {
           nextAnnouncements = (announcementsRes.data || []).map(mapAnnouncement);
           setAnnouncements(nextAnnouncements);
         }
@@ -1662,7 +1677,7 @@ export default function App() {
                 message: 'Failed to send a request to the Edge Function (timed out)',
               },
             }),
-          3500
+          10000
         );
       });
 
@@ -3423,8 +3438,10 @@ export default function App() {
                 unlockAdmin={unlockAdmin}
                 lockAdmin={lockAdmin}
                 refreshArenaData={refreshArenaData}
+                edgeOutdated={edgeOutdated}
                 onNewGameCreated={() => clearIncompleteLocalTimers(teamInfo?.id)}
                 onGamesUpdated={(nextGames) => {
+                  localAdminGameOverrideRef.current = true;
                   setGames(nextGames);
                   writeCachedSharedArenaState({
                     ...readCachedSharedArenaState(),
@@ -3432,6 +3449,7 @@ export default function App() {
                   });
                 }}
                 onAnnouncementPublished={(created) => {
+                  localAdminAnnounceOverrideRef.current = true;
                   setAnnouncements((prev) => {
                     const deduped = prev.filter((entry) => entry.id !== created.id);
                     const next = [created, ...deduped].slice(0, 6);
@@ -5365,6 +5383,7 @@ function AdminView({
   unlockAdmin,
   lockAdmin,
   refreshArenaData,
+  edgeOutdated,
   onNewGameCreated,
   onGamesUpdated,
   onAnnouncementPublished,
@@ -5384,6 +5403,7 @@ function AdminView({
   unlockAdmin: (passcode: string) => Promise<void>;
   lockAdmin: () => void;
   refreshArenaData: (explicit?: boolean) => Promise<void>;
+  edgeOutdated: boolean;
   onNewGameCreated: () => void;
   onGamesUpdated: (games: GameLobby[]) => void;
   onAnnouncementPublished: (item: AnnouncementItem) => void;
@@ -5609,14 +5629,29 @@ function AdminView({
     setLaunchBusy(true);
     try {
       if (hasLiveEvent) {
-        const liveGame = games.find((game) => game.status === 'live');
-        const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
-          gameId: liveGame?.id || '*',
-          status: 'paused',
-          applyToAll: true,
-        });
-        if (Array.isArray(response?.games)) {
-          onGamesUpdated(response.games.map(mapGame));
+        const liveGames = games.filter((game) => game.status === 'live');
+        let latestGames: Record<string, unknown>[] | undefined;
+        if (liveGames.length > 0) {
+          const responses = await Promise.all(
+            liveGames.map((game, idx) =>
+              invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+                gameId: game.id,
+                status: 'paused',
+                applyToAll: idx === 0,
+              })
+            )
+          );
+          latestGames = responses.find((res) => Array.isArray(res?.games))?.games;
+        } else {
+          const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+            gameId: '*',
+            status: 'paused',
+            applyToAll: true,
+          });
+          latestGames = response?.games;
+        }
+        if (Array.isArray(latestGames)) {
+          onGamesUpdated(latestGames.map(mapGame));
         } else {
           onGamesUpdated(
             games.map((game) =>
@@ -5645,14 +5680,29 @@ function AdminView({
   const endArenaGame = async () => {
     setLaunchBusy(true);
     try {
-      const activeGame = games.find((game) => game.status !== 'ended');
-      const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
-        gameId: activeGame?.id || '*',
-        status: 'ended',
-        applyToAll: true,
-      });
-      if (Array.isArray(response?.games)) {
-        onGamesUpdated(response.games.map(mapGame));
+      const activeGames = games.filter((game) => game.status !== 'ended');
+      let latestGames: Record<string, unknown>[] | undefined;
+      if (activeGames.length > 0) {
+        const responses = await Promise.all(
+          activeGames.map((game, idx) =>
+            invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+              gameId: game.id,
+              status: 'ended',
+              applyToAll: idx === 0,
+            })
+          )
+        );
+        latestGames = responses.find((res) => Array.isArray(res?.games))?.games;
+      } else {
+        const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+          gameId: '*',
+          status: 'ended',
+          applyToAll: true,
+        });
+        latestGames = response?.games;
+      }
+      if (Array.isArray(latestGames)) {
+        onGamesUpdated(latestGames.map(mapGame));
       } else {
         onGamesUpdated(games.map((game) => ({ ...game, status: 'ended' })));
       }
@@ -5911,6 +5961,17 @@ function AdminView({
           accent="orange"
         />
       </div>
+
+      {edgeOutdated && (
+        <div className="setup-callout">
+          <ShieldAlert size={17} />
+          <span>
+            Your deployed Supabase Edge Function <b>arena</b> does not have the latest Neon sync
+            actions yet. Redeploy <b>supabase/functions/arena/index.ts</b> so Pause, End Game, and
+            Announcements sync across all participant devices.
+          </span>
+        </div>
+      )}
 
       <section
         className="admin-leaderboard-section"
