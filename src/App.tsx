@@ -3424,6 +3424,13 @@ export default function App() {
                 lockAdmin={lockAdmin}
                 refreshArenaData={refreshArenaData}
                 onNewGameCreated={() => clearIncompleteLocalTimers(teamInfo?.id)}
+                onGamesUpdated={(nextGames) => {
+                  setGames(nextGames);
+                  writeCachedSharedArenaState({
+                    ...readCachedSharedArenaState(),
+                    games: nextGames,
+                  });
+                }}
                 onAnnouncementPublished={(created) => {
                   setAnnouncements((prev) => {
                     const deduped = prev.filter((entry) => entry.id !== created.id);
@@ -5359,6 +5366,7 @@ function AdminView({
   lockAdmin,
   refreshArenaData,
   onNewGameCreated,
+  onGamesUpdated,
   onAnnouncementPublished,
 }: {
   admin: boolean;
@@ -5377,6 +5385,7 @@ function AdminView({
   lockAdmin: () => void;
   refreshArenaData: (explicit?: boolean) => Promise<void>;
   onNewGameCreated: () => void;
+  onGamesUpdated: (games: GameLobby[]) => void;
   onAnnouncementPublished: (item: AnnouncementItem) => void;
 }) {
   const [announcement, setAnnouncement] = useState({ title: '', message: '' });
@@ -5537,35 +5546,59 @@ function AdminView({
   const applyGameDurationAndGoLive = async (minutes: number, announcementLabel: string) => {
     const mins = clampGameDurationMinutes(minutes);
     const gameTitle = `Cyber Mystery Arena (${mins}m)`;
-    const existingNonEnded = games.find((game) => game.status !== 'ended');
-    const matchingExisting =
-      existingNonEnded && parseDurationMinutesFromGame(existingNonEnded) === mins
-        ? existingNonEnded
-        : null;
+    const existingNonEnded =
+      games.find((game) => game.status === 'live') ||
+      games.find((game) => game.status === 'paused') ||
+      games.find((game) => game.status !== 'ended') ||
+      null;
 
-    if (matchingExisting) {
-      await invoke('adminSetGameStatus', {
-        gameId: matchingExisting.id,
+    if (existingNonEnded) {
+      const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+        gameId: existingNonEnded.id,
         status: 'live',
         durationMinutes: mins,
         name: gameTitle,
       });
+      if (Array.isArray(response?.games)) {
+        onGamesUpdated(response.games.map(mapGame));
+      } else {
+        onGamesUpdated(
+          games.map((game) =>
+            game.id === existingNonEnded.id
+              ? { ...game, status: 'live', name: gameTitle, durationMinutes: mins }
+              : game.status !== 'ended'
+              ? { ...game, status: 'ended' }
+              : game
+          )
+        );
+      }
     } else {
-      const created = await invoke<GameLobby>('adminCreateGame', {
+      const created = await invoke<Record<string, unknown>>('adminCreateGame', {
         name: gameTitle,
         caseId: cases[0].id,
         durationMinutes: mins,
+        status: 'live',
       });
-      await invoke('adminSetGameStatus', {
-        gameId: created.id,
+      const mappedCreated = mapGame({
+        ...created,
         status: 'live',
         durationMinutes: mins,
         name: gameTitle,
       });
-      const olderGames = games.filter((game) => game.id !== created.id && game.status !== 'ended');
-      await Promise.all(
-        olderGames.map((game) => invoke('adminSetGameStatus', { gameId: game.id, status: 'ended' }))
-      );
+      if (created?.status !== 'live') {
+        await invoke('adminSetGameStatus', {
+          gameId: mappedCreated.id,
+          status: 'live',
+          durationMinutes: mins,
+          name: gameTitle,
+        });
+      }
+      onGamesUpdated([
+        mappedCreated,
+        ...games
+          .filter((game) => game.id !== mappedCreated.id)
+          .map((game) => ({ ...game, status: 'ended' as const })),
+      ]);
       onNewGameCreated();
     }
     setDurationInput(String(mins));
@@ -5576,16 +5609,29 @@ function AdminView({
     setLaunchBusy(true);
     try {
       if (hasLiveEvent) {
-        const liveGames = games.filter((game) => game.status === 'live');
-        await Promise.all(
-          liveGames.map((game) => invoke('adminSetGameStatus', { gameId: game.id, status: 'paused' }))
-        );
+        const liveGame = games.find((game) => game.status === 'live');
+        const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+          gameId: liveGame?.id || '*',
+          status: 'paused',
+          applyToAll: true,
+        });
+        if (Array.isArray(response?.games)) {
+          onGamesUpdated(response.games.map(mapGame));
+        } else {
+          onGamesUpdated(
+            games.map((game) =>
+              game.status === 'live' ? { ...game, status: 'paused' } : game
+            )
+          );
+        }
         setNotice('Game paused. Case files are now hidden from participants.');
       } else {
         const mins = clampGameDurationMinutes(durationInput, configuredGameMinutes);
         await applyGameDurationAndGoLive(
           mins,
-          'Game started ({mins} min)! All 30 case files are now unlocked for participants.'
+          isGamePaused
+            ? 'Game resumed ({mins} min)! All 30 case files are unlocked.'
+            : 'Game started ({mins} min)! All 30 case files are now unlocked for participants.'
         );
       }
       await refreshArenaData();
@@ -5599,10 +5645,17 @@ function AdminView({
   const endArenaGame = async () => {
     setLaunchBusy(true);
     try {
-      const activeGames = games.filter((game) => game.status !== 'ended');
-      await Promise.all(
-        activeGames.map((game) => invoke('adminSetGameStatus', { gameId: game.id, status: 'ended' }))
-      );
+      const activeGame = games.find((game) => game.status !== 'ended');
+      const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+        gameId: activeGame?.id || '*',
+        status: 'ended',
+        applyToAll: true,
+      });
+      if (Array.isArray(response?.games)) {
+        onGamesUpdated(response.games.map(mapGame));
+      } else {
+        onGamesUpdated(games.map((game) => ({ ...game, status: 'ended' })));
+      }
       setNotice('Game ended. All case files are closed and standings are finalized.');
       await refreshArenaData();
     } catch (error) {

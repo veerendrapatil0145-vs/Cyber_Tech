@@ -1043,13 +1043,21 @@ async function startServer() {
 
         const hadOnlyEndedGames =
           db.games.length > 0 && db.games.every((entry) => entry.status === 'ended');
+        const requestedStatus = payload.status === 'live' ? 'live' : 'open';
+        if (requestedStatus === 'live') {
+          for (const existing of db.games) {
+            if (existing.status !== 'ended') {
+              existing.status = 'ended';
+            }
+          }
+        }
 
         const game: GameRecord = {
           id: `game_${crypto.randomUUID().slice(0, 8)}`,
           name,
           caseId,
           inviteCode,
-          status: 'open',
+          status: requestedStatus,
           durationMinutes,
           participantCount: 0,
           participantTeamIds: [],
@@ -1066,7 +1074,7 @@ async function startServer() {
       }
 
       if (action === 'adminSetGameStatus') {
-        const gameId = typeof payload.gameId === 'string' ? payload.gameId : '';
+        const gameId = typeof payload.gameId === 'string' ? payload.gameId.trim() : '';
         const status = payload.status;
         if (
           status !== 'open' &&
@@ -1077,19 +1085,52 @@ async function startServer() {
           res.status(400).json({ error: 'Invalid event status.' });
           return;
         }
-        const game = db.games.find((entry) => entry.id === gameId);
-        if (!game) {
-          res.status(404).json({ error: 'Event not found.' });
-          return;
-        }
+        const applyToAll = Boolean(payload.applyToAll) || gameId === '*';
+        const matchedGame =
+          gameId && gameId !== '*' ? db.games.find((entry) => entry.id === gameId) : undefined;
         const wasLive = db.games.some((entry) => entry.status === 'live');
-        game.status = status;
-        if (typeof payload.name === 'string' && payload.name.trim()) {
-          game.name = payload.name.trim();
+        let responseGame: GameRecord | null = matchedGame || null;
+
+        if (status === 'paused' && (applyToAll || !matchedGame)) {
+          for (const entry of db.games) {
+            if (entry.status === 'live' || entry.id === gameId) {
+              entry.status = 'paused';
+              responseGame = responseGame || entry;
+            }
+          }
+        } else if (status === 'ended' && (applyToAll || !matchedGame)) {
+          for (const entry of db.games) {
+            if (entry.status !== 'ended') {
+              entry.status = 'ended';
+              responseGame = responseGame || entry;
+            }
+          }
+        } else {
+          const targetGame = matchedGame || db.games.find((entry) => entry.status !== 'ended');
+          if (!targetGame) {
+            res.status(404).json({ error: 'Event not found.' });
+            return;
+          }
+          if (status === 'live') {
+            for (const entry of db.games) {
+              if (entry.id !== targetGame.id && entry.status !== 'ended') {
+                entry.status = 'ended';
+              }
+            }
+          }
+          targetGame.status = status;
+          if (typeof payload.name === 'string' && payload.name.trim()) {
+            targetGame.name = payload.name.trim();
+          }
+          if (payload.durationMinutes !== undefined) {
+            targetGame.durationMinutes = normalizeGameDurationMinutes(
+              payload.durationMinutes,
+              targetGame.name
+            );
+          }
+          responseGame = targetGame;
         }
-        if (payload.durationMinutes !== undefined) {
-          game.durationMinutes = normalizeGameDurationMinutes(payload.durationMinutes, game.name);
-        }
+
         const isNowLive = db.games.some((entry) => entry.status === 'live');
         const now = Date.now();
         if (wasLive && !isNowLive) {
@@ -1124,8 +1165,9 @@ async function startServer() {
           }
         }
         await persistDb(db);
-        broadcastEvent('state', buildPublicState(db, false));
-        res.json(game);
+        const publicState = buildPublicState(db, false);
+        broadcastEvent('state', publicState);
+        res.json({ ...(responseGame || {}), ok: true, games: publicState.games });
         return;
       }
 
