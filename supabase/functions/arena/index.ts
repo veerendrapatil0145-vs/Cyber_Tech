@@ -560,6 +560,131 @@ function compactCaseScores(raw: unknown): Record<string, Record<string, unknown>
   return out;
 }
 
+let gameTimersTableEnsured = false;
+
+async function ensureGameTimersTable(sql: NonNullable<typeof sqlClient>): Promise<boolean> {
+  if (gameTimersTableEnsured) return true;
+  try {
+    await sql`
+      CREATE TABLE IF NOT EXISTS public.game_timers (
+        game_id uuid PRIMARY KEY,
+        accumulated_seconds integer NOT NULL DEFAULT 0,
+        live_since timestamptz,
+        duration_minutes integer,
+        updated_at timestamptz NOT NULL DEFAULT NOW()
+      )
+    `;
+    gameTimersTableEnsured = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseMinutesFromGame(rawDuration: unknown, name: unknown): number {
+  const num = typeof rawDuration === 'number' ? rawDuration : Number(rawDuration);
+  if (Number.isFinite(num) && num >= 1) {
+    return Math.max(1, Math.min(300, Math.round(num)));
+  }
+  const match = typeof name === 'string' ? name.match(/\((\d+)\s*m\)/i)?.[1] : undefined;
+  if (match) {
+    const parsed = Number(match);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.max(1, Math.min(300, Math.round(parsed)));
+    }
+  }
+  return 30;
+}
+
+async function fetchGamesWithTimersAndAutoExpire(
+  sql: NonNullable<typeof sqlClient>
+): Promise<Array<Record<string, unknown>>> {
+  const hasTimers = await ensureGameTimersTable(sql);
+  const gameRows = await sql`
+    SELECT id, name, case_id, status, participant_count, created_at
+    FROM public.games
+    ORDER BY created_at DESC
+    LIMIT 5
+  `;
+  const timerMap = new Map<string, Record<string, unknown>>();
+  if (hasTimers && gameRows.length > 0) {
+    try {
+      const timerRows = await sql`
+        SELECT game_id, accumulated_seconds, live_since, duration_minutes
+        FROM public.game_timers
+      `;
+      for (const row of timerRows) {
+        timerMap.set(String(row.game_id), row);
+      }
+    } catch {
+      // Fall back to games.created_at when timer rows cannot be read.
+    }
+  }
+
+  const nowMs = Date.now();
+  const enriched: Array<Record<string, unknown>> = [];
+  for (const game of gameRows) {
+    const gId = String(game.id);
+    const timer = timerMap.get(gId);
+    const durationMinutes = parseMinutesFromGame(timer?.duration_minutes, game.name);
+    const totalSeconds = durationMinutes * 60;
+    const baseSeconds = timer ? Math.max(0, Number(timer.accumulated_seconds || 0)) : 0;
+    const liveSinceRaw = timer?.live_since
+      ? String(timer.live_since)
+      : game.status === 'live' && !timer
+      ? String(game.created_at)
+      : null;
+    const liveSinceMs = liveSinceRaw ? Date.parse(liveSinceRaw) : NaN;
+    const elapsedSeconds =
+      game.status === 'live' && Number.isFinite(liveSinceMs)
+        ? baseSeconds + Math.max(0, Math.floor((nowMs - liveSinceMs) / 1000))
+        : baseSeconds;
+
+    if (game.status === 'live' && elapsedSeconds >= totalSeconds) {
+      await sql`
+        UPDATE public.games
+        SET status = 'ended'
+        WHERE id = ${gId}::uuid AND status = 'live'
+      `;
+      if (hasTimers) {
+        try {
+          await sql`
+            INSERT INTO public.game_timers (
+              game_id, accumulated_seconds, live_since, duration_minutes, updated_at
+            )
+            VALUES (${gId}::uuid, ${totalSeconds}, NULL, ${durationMinutes}, NOW())
+            ON CONFLICT (game_id) DO UPDATE SET
+              accumulated_seconds = EXCLUDED.accumulated_seconds,
+              live_since = NULL,
+              duration_minutes = EXCLUDED.duration_minutes,
+              updated_at = NOW()
+          `;
+        } catch {
+          // Ignore auxiliary timer table failures.
+        }
+      }
+      enriched.push({
+        ...game,
+        status: 'ended',
+        duration_minutes: durationMinutes,
+        accumulated_seconds: totalSeconds,
+        live_since: null,
+        server_now: nowMs,
+      });
+    } else {
+      enriched.push({
+        ...game,
+        duration_minutes: durationMinutes,
+        accumulated_seconds: baseSeconds,
+        live_since:
+          game.status === 'live' && Number.isFinite(liveSinceMs) ? liveSinceMs : null,
+        server_now: nowMs,
+      });
+    }
+  }
+  return enriched;
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
@@ -650,12 +775,7 @@ Deno.serve(async (req) => {
 
       const [myRankRows, gameRows, announcementRows, statRows] = await Promise.all([
         myRankPromise,
-        sql`
-          SELECT id, name, case_id, status, participant_count, created_at
-          FROM public.games
-          ORDER BY created_at DESC
-          LIMIT 5
-        `,
+        fetchGamesWithTimersAndAutoExpire(sql),
         sql`
           SELECT id, title, message, created_at
           FROM public.announcements
@@ -681,6 +801,7 @@ Deno.serve(async (req) => {
         games: gameRows,
         announcements: announcementRows,
         registeredCount: Number(statRows[0]?.registered_teams ?? 0),
+        serverNow: Date.now(),
       });
     }
 
@@ -822,6 +943,20 @@ Deno.serve(async (req) => {
       `;
       if (teamRows.length === 0) return json({ error: 'Team membership required.' }, 403);
 
+      const currentGames = await fetchGamesWithTimersAndAutoExpire(sql);
+      if (currentGames.length > 0 && !currentGames.some((g) => g.status === 'live')) {
+        const latestStatus = String(currentGames[0]?.status || 'ended');
+        return json(
+          {
+            error:
+              latestStatus === 'paused'
+                ? 'Game is currently paused by the administrator.'
+                : 'The game has ended. All cases are now closed.',
+          },
+          403
+        );
+      }
+
       const existingRows = await sql`
         SELECT progress, hints_used, started_at
         FROM public.sessions
@@ -896,6 +1031,11 @@ Deno.serve(async (req) => {
       const session = sessionRows[0];
       if (!session) return json({ error: 'Start the investigation first.' }, 404);
 
+      const currentGames = await fetchGamesWithTimersAndAutoExpire(sql);
+      if (currentGames.length > 0 && !currentGames.some((g) => g.status === 'live')) {
+        return json({ error: 'The game has ended. All cases are now closed.' }, 403);
+      }
+
       const maxHints = caseAnswerKeys[caseId]?.maxHints ?? 2;
       const nextHints = Math.min(maxHints, Number(session.hints_used || 0) + 1);
       await sql`
@@ -945,6 +1085,20 @@ Deno.serve(async (req) => {
           rank: Number(rankRows[0]?.rank ?? 1),
           message: 'This case was already closed by your team. Returning verified result.',
         });
+      }
+
+      const currentGames = await fetchGamesWithTimersAndAutoExpire(sql);
+      if (currentGames.length > 0 && !currentGames.some((g) => g.status === 'live')) {
+        const latestStatus = String(currentGames[0]?.status || 'ended');
+        return json(
+          {
+            error:
+              latestStatus === 'paused'
+                ? 'Game is currently paused by the administrator.'
+                : 'The game has ended. Submissions are now closed.',
+          },
+          403
+        );
       }
 
       const sessionRows = await sql`
@@ -1235,12 +1389,30 @@ Deno.serve(async (req) => {
       if (!name) return json({ error: 'Event name is required.' }, 400);
       const caseId = String(payload.caseId || 'case-01');
       const requestedStatus = payload.status === 'live' ? 'live' : 'open';
+      const durationMinutes = parseMinutesFromGame(payload.durationMinutes, name);
+      const hasTimers = await ensureGameTimersTable(sql);
       if (requestedStatus === 'live') {
         await sql`
           UPDATE public.games
           SET status = 'ended'
           WHERE status <> 'ended'
         `;
+        if (hasTimers) {
+          try {
+            await sql`
+              UPDATE public.game_timers
+              SET accumulated_seconds = accumulated_seconds + COALESCE(
+                    GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - live_since)))::int),
+                    0
+                  ),
+                  live_since = NULL,
+                  updated_at = NOW()
+              WHERE live_since IS NOT NULL
+            `;
+          } catch {
+            // Ignore auxiliary timer errors.
+          }
+        }
       }
       const gameRows = await sql`
         INSERT INTO public.games (name, case_id, status)
@@ -1249,11 +1421,39 @@ Deno.serve(async (req) => {
       `;
       const game = gameRows[0];
       if (!game) return json({ error: 'Unable to create game.' }, 400);
+      const nowMs = Date.now();
+      if (hasTimers) {
+        try {
+          await sql`
+            INSERT INTO public.game_timers (
+              game_id, accumulated_seconds, live_since, duration_minutes, updated_at
+            )
+            VALUES (
+              ${String(game.id)}::uuid,
+              0,
+              ${requestedStatus === 'live' ? new Date(nowMs).toISOString() : null},
+              ${durationMinutes},
+              NOW()
+            )
+            ON CONFLICT (game_id) DO UPDATE SET
+              accumulated_seconds = 0,
+              live_since = EXCLUDED.live_since,
+              duration_minutes = EXCLUDED.duration_minutes,
+              updated_at = NOW()
+          `;
+        } catch {
+          // Ignore auxiliary timer errors.
+        }
+      }
       return json({
         id: game.id,
         name: game.name,
         caseId: game.case_id,
         status: game.status,
+        durationMinutes,
+        accumulatedSeconds: 0,
+        liveSince: requestedStatus === 'live' ? nowMs : null,
+        serverNow: nowMs,
         participantCount: game.participant_count ?? 0,
         createdAt: game.created_at,
       });
@@ -1271,20 +1471,52 @@ Deno.serve(async (req) => {
       }
       const nextName =
         typeof payload.name === 'string' && payload.name.trim() ? payload.name.trim() : null;
+      const requestedDuration =
+        payload.durationMinutes !== undefined
+          ? parseMinutesFromGame(payload.durationMinutes, nextName)
+          : null;
+      const hasTimers = await ensureGameTimersTable(sql);
+
+      const freezeTimerIds = async (ids: string[]) => {
+        if (!hasTimers || ids.length === 0) return;
+        for (const id of ids) {
+          try {
+            await sql`
+              INSERT INTO public.game_timers (
+                game_id, accumulated_seconds, live_since, updated_at
+              )
+              VALUES (${id}::uuid, 0, NULL, NOW())
+              ON CONFLICT (game_id) DO UPDATE SET
+                accumulated_seconds = public.game_timers.accumulated_seconds + COALESCE(
+                  GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - public.game_timers.live_since)))::int),
+                  0
+                ),
+                live_since = NULL,
+                updated_at = NOW()
+            `;
+          } catch {
+            // Ignore auxiliary timer errors.
+          }
+        }
+      };
 
       if (status === 'paused') {
         if (applyToAll) {
-          await sql`
+          const paused = await sql`
             UPDATE public.games
             SET status = 'paused'
             WHERE status = 'live'
+            RETURNING id
           `;
+          await freezeTimerIds(paused.map((r) => String(r.id)));
           if (UUID_RE.test(gameId)) {
-            await sql`
+            const extraPaused = await sql`
               UPDATE public.games
               SET status = 'paused'
               WHERE id = ${gameId}::uuid AND status <> 'ended'
+              RETURNING id
             `;
+            await freezeTimerIds(extraPaused.map((r) => String(r.id)));
           }
         } else {
           const pausedRows = await sql`
@@ -1294,20 +1526,26 @@ Deno.serve(async (req) => {
             RETURNING id
           `;
           if (pausedRows.length === 0) {
-            await sql`
+            const fallbackPaused = await sql`
               UPDATE public.games
               SET status = 'paused'
               WHERE status = 'live'
+              RETURNING id
             `;
+            await freezeTimerIds(fallbackPaused.map((r) => String(r.id)));
+          } else {
+            await freezeTimerIds(pausedRows.map((r) => String(r.id)));
           }
         }
       } else if (status === 'ended') {
         if (applyToAll) {
-          await sql`
+          const ended = await sql`
             UPDATE public.games
             SET status = 'ended'
             WHERE status <> 'ended'
+            RETURNING id
           `;
+          await freezeTimerIds(ended.map((r) => String(r.id)));
         } else {
           const endedRows = await sql`
             UPDATE public.games
@@ -1316,39 +1554,32 @@ Deno.serve(async (req) => {
             RETURNING id
           `;
           if (endedRows.length === 0) {
-            await sql`
+            const fallbackEnded = await sql`
               UPDATE public.games
               SET status = 'ended'
               WHERE status <> 'ended'
+              RETURNING id
             `;
+            await freezeTimerIds(fallbackEnded.map((r) => String(r.id)));
+          } else {
+            await freezeTimerIds(endedRows.map((r) => String(r.id)));
           }
         }
       } else {
         if (status === 'live') {
           if (UUID_RE.test(gameId)) {
-            await sql`
+            const endedOthers = await sql`
               UPDATE public.games
               SET status = 'ended'
               WHERE id <> ${gameId}::uuid AND status <> 'ended'
+              RETURNING id
             `;
+            await freezeTimerIds(endedOthers.map((r) => String(r.id)));
           }
         }
         let updatedRows: Record<string, unknown>[] = [];
-        if (UUID_RE.test(gameId)) {
-          updatedRows = nextName
-            ? await sql`
-                UPDATE public.games
-                SET status = ${status}, name = ${nextName}
-                WHERE id = ${gameId}::uuid
-                RETURNING id
-              `
-            : await sql`
-                UPDATE public.games
-                SET status = ${status}
-                WHERE id = ${gameId}::uuid
-                RETURNING id
-              `;
-        } else if (applyToAll) {
+        let targetId = UUID_RE.test(gameId) ? gameId : '';
+        if (!targetId && applyToAll) {
           const latestRows = await sql`
             SELECT id
             FROM public.games
@@ -1356,21 +1587,43 @@ Deno.serve(async (req) => {
             ORDER BY created_at DESC
             LIMIT 1
           `;
-          const targetId = latestRows[0]?.id ? String(latestRows[0].id) : '';
-          if (targetId && UUID_RE.test(targetId)) {
-            updatedRows = nextName
-              ? await sql`
-                  UPDATE public.games
-                  SET status = ${status}, name = ${nextName}
-                  WHERE id = ${targetId}::uuid
-                  RETURNING id
-                `
-              : await sql`
-                  UPDATE public.games
-                  SET status = ${status}
-                  WHERE id = ${targetId}::uuid
-                  RETURNING id
+          targetId = latestRows[0]?.id ? String(latestRows[0].id) : '';
+        }
+        if (targetId && UUID_RE.test(targetId)) {
+          updatedRows = nextName
+            ? await sql`
+                UPDATE public.games
+                SET status = ${status}, name = ${nextName}
+                WHERE id = ${targetId}::uuid
+                RETURNING id, name, created_at
+              `
+            : await sql`
+                UPDATE public.games
+                SET status = ${status}
+                WHERE id = ${targetId}::uuid
+                RETURNING id, name, created_at
+              `;
+          if (updatedRows.length > 0 && hasTimers) {
+            const resolvedDuration =
+              requestedDuration ?? parseMinutesFromGame(null, updatedRows[0].name);
+            try {
+              if (status === 'live') {
+                await sql`
+                  INSERT INTO public.game_timers (
+                    game_id, accumulated_seconds, live_since, duration_minutes, updated_at
+                  )
+                  VALUES (${targetId}::uuid, 0, NOW(), ${resolvedDuration}, NOW())
+                  ON CONFLICT (game_id) DO UPDATE SET
+                    live_since = COALESCE(public.game_timers.live_since, NOW()),
+                    duration_minutes = ${resolvedDuration},
+                    updated_at = NOW()
                 `;
+              } else {
+                await freezeTimerIds([targetId]);
+              }
+            } catch {
+              // Ignore auxiliary timer errors.
+            }
           }
         }
         if (updatedRows.length === 0) {
@@ -1378,13 +1631,8 @@ Deno.serve(async (req) => {
         }
       }
 
-      const updatedGames = await sql`
-        SELECT id, name, case_id, status, participant_count, created_at
-        FROM public.games
-        ORDER BY created_at DESC
-        LIMIT 5
-      `;
-      return json({ ok: true, games: updatedGames });
+      const updatedGames = await fetchGamesWithTimersAndAutoExpire(sql);
+      return json({ ok: true, games: updatedGames, serverNow: Date.now() });
     }
 
     if (action === 'adminAnnounce') {
@@ -1416,12 +1664,7 @@ Deno.serve(async (req) => {
           ORDER BY score DESC
           LIMIT 200
         `,
-        sql`
-          SELECT id, name, case_id, status, participant_count, created_at
-          FROM public.games
-          ORDER BY created_at DESC
-          LIMIT 5
-        `,
+        fetchGamesWithTimersAndAutoExpire(sql),
         sql`
           SELECT id, title, message, created_at
           FROM public.announcements

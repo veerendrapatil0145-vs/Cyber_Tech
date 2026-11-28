@@ -57,6 +57,9 @@ interface GameRecord {
   inviteCode: string;
   status: 'open' | 'live' | 'paused' | 'ended';
   durationMinutes?: number;
+  accumulatedSeconds?: number;
+  liveSince?: number | null;
+  endedAt?: string;
   participantCount: number;
   participantTeamIds: string[];
   createdAt: string;
@@ -75,6 +78,60 @@ function normalizeGameDurationMinutes(raw: unknown, name?: string): number {
     }
   }
   return 30;
+}
+
+function getGameElapsedSeconds(game: GameRecord, now = Date.now()): number {
+  const base =
+    typeof game.accumulatedSeconds === 'number' && Number.isFinite(game.accumulatedSeconds)
+      ? Math.max(0, game.accumulatedSeconds)
+      : 0;
+  if (game.status !== 'live') return base;
+  if (typeof game.liveSince === 'number' && Number.isFinite(game.liveSince)) {
+    return base + Math.max(0, Math.floor((now - game.liveSince) / 1000));
+  }
+  const createdMs = Date.parse(game.createdAt);
+  if (Number.isFinite(createdMs)) {
+    return Math.max(0, Math.floor((now - createdMs) / 1000));
+  }
+  return base;
+}
+
+function freezeActiveSessions(db: ArenaDatabase, now = Date.now()): void {
+  for (const session of db.sessions) {
+    if (session.completed) continue;
+    if (typeof session.accumulatedElapsedSeconds !== 'number') {
+      session.accumulatedElapsedSeconds = Math.max(0, Math.floor((now - session.startedAt) / 1000));
+      session.runningSince = null;
+    } else if (typeof session.runningSince === 'number') {
+      session.accumulatedElapsedSeconds += Math.max(
+        0,
+        Math.floor((now - session.runningSince) / 1000)
+      );
+      session.runningSince = null;
+    }
+  }
+}
+
+function syncExpiredGames(db: ArenaDatabase, now = Date.now()): boolean {
+  let changed = false;
+  for (const game of db.games) {
+    if (game.status !== 'live') continue;
+    const mins = normalizeGameDurationMinutes(game.durationMinutes, game.name);
+    const totalSeconds = mins * 60;
+    const elapsed = getGameElapsedSeconds(game, now);
+    if (elapsed >= totalSeconds) {
+      game.status = 'ended';
+      game.durationMinutes = mins;
+      game.accumulatedSeconds = totalSeconds;
+      game.liveSince = null;
+      game.endedAt = new Date(now).toISOString();
+      changed = true;
+    }
+  }
+  if (changed) {
+    freezeActiveSessions(db, now);
+  }
+  return changed;
 }
 
 interface AnnouncementRecord {
@@ -421,6 +478,7 @@ function buildPublicState(db: ArenaDatabase, isAdmin: boolean, playerId = '') {
     stats: {
       registered_teams: db.teams.length,
     },
+    serverNow: Date.now(),
     isAdmin,
   };
 }
@@ -472,6 +530,10 @@ async function startServer() {
 
   app.get('/api/state', async (req, res) => {
     const db = await ensureDb();
+    if (syncExpiredGames(db)) {
+      await persistDb(db);
+      broadcastEvent('state', buildPublicState(db, false));
+    }
     const isAdmin = await isAdminRequestAsync(req);
     res.json(buildPublicState(db, isAdmin, getPlayerId(req)));
   });
@@ -486,6 +548,10 @@ async function startServer() {
     }
 
     const db = await ensureDb();
+    if (syncExpiredGames(db)) {
+      await persistDb(db);
+      broadcastEvent('state', buildPublicState(db, false));
+    }
     const team = findTeamForPlayer(db, playerId, teamId);
     if (!team) {
       res.status(403).json({ error: 'You are not a member of this team.' });
@@ -517,6 +583,10 @@ async function startServer() {
     }
 
     const db = await ensureDb();
+    if (syncExpiredGames(db)) {
+      await persistDb(db);
+      broadcastEvent('state', buildPublicState(db, false));
+    }
 
     if (action === 'adminLogin') {
       const passcode = typeof payload.passcode === 'string' ? payload.passcode.trim() : '';
@@ -661,6 +731,16 @@ async function startServer() {
         db.games.length > 0
           ? db.games.some((entry) => entry.status === 'live')
           : payload.isLiveGame !== false;
+      if (db.games.length > 0 && !hasLiveGame) {
+        const latestStatus = db.games[0]?.status;
+        res.status(403).json({
+          error:
+            latestStatus === 'paused'
+              ? 'Game is currently paused by the administrator.'
+              : 'The game has ended. All cases are now closed.',
+        });
+        return;
+      }
       const now = Date.now();
       let session = db.sessions.find((entry) => entry.teamId === team.id && entry.caseId === caseId);
       if (!session) {
@@ -753,6 +833,10 @@ async function startServer() {
         res.status(404).json({ error: 'Start the investigation before requesting a hint.' });
         return;
       }
+      if (db.games.length > 0 && !db.games.some((entry) => entry.status === 'live')) {
+        res.status(403).json({ error: 'The game has ended. All cases are now closed.' });
+        return;
+      }
       const maxHints = caseAnswerKeys[caseId]?.maxHints ?? 2;
       if (session.hintsUsed < maxHints) {
         session.hintsUsed += 1;
@@ -806,6 +890,16 @@ async function startServer() {
         db.games.length > 0
           ? db.games.some((entry) => entry.status === 'live')
           : payload.isLiveGame !== false;
+      if (db.games.length > 0 && !hasLiveGame) {
+        const latestStatus = db.games[0]?.status;
+        res.status(403).json({
+          error:
+            latestStatus === 'paused'
+              ? 'Game is currently paused by the administrator.'
+              : 'The game has ended. Submissions are now closed.',
+        });
+        return;
+      }
       const session = db.sessions.find((entry) => entry.teamId === team.id && entry.caseId === caseId);
       const clientHints =
         typeof payload.hintsUsed === 'number' && Number.isFinite(payload.hintsUsed)
@@ -1006,6 +1100,7 @@ async function startServer() {
         games: publicState.games,
         announcements: publicState.announcements,
         registeredCount: publicState.stats.registered_teams,
+        serverNow: publicState.serverNow,
       });
       return;
     }
@@ -1045,10 +1140,14 @@ async function startServer() {
         const hadOnlyEndedGames =
           db.games.length > 0 && db.games.every((entry) => entry.status === 'ended');
         const requestedStatus = payload.status === 'live' ? 'live' : 'open';
+        const now = Date.now();
         if (requestedStatus === 'live') {
           for (const existing of db.games) {
             if (existing.status !== 'ended') {
+              existing.accumulatedSeconds = getGameElapsedSeconds(existing, now);
+              existing.liveSince = null;
               existing.status = 'ended';
+              existing.endedAt = new Date(now).toISOString();
             }
           }
         }
@@ -1060,17 +1159,20 @@ async function startServer() {
           inviteCode,
           status: requestedStatus,
           durationMinutes,
+          accumulatedSeconds: 0,
+          liveSince: requestedStatus === 'live' ? now : null,
           participantCount: 0,
           participantTeamIds: [],
-          createdAt: new Date().toISOString(),
+          createdAt: new Date(now).toISOString(),
         };
         db.games.unshift(game);
         if (hadOnlyEndedGames) {
           db.sessions = db.sessions.filter((session) => session.completed);
         }
         await persistDb(db);
-        broadcastEvent('state', buildPublicState(db, false));
-        res.json(game);
+        const publicState = buildPublicState(db, false);
+        broadcastEvent('state', publicState);
+        res.json({ ...game, serverNow: publicState.serverNow });
         return;
       }
 
@@ -1090,11 +1192,14 @@ async function startServer() {
         const matchedGame =
           gameId && gameId !== '*' ? db.games.find((entry) => entry.id === gameId) : undefined;
         const wasLive = db.games.some((entry) => entry.status === 'live');
+        const now = Date.now();
         let responseGame: GameRecord | null = matchedGame || null;
 
         if (status === 'paused' && (applyToAll || !matchedGame)) {
           for (const entry of db.games) {
             if (entry.status === 'live' || entry.id === gameId) {
+              entry.accumulatedSeconds = getGameElapsedSeconds(entry, now);
+              entry.liveSince = null;
               entry.status = 'paused';
               responseGame = responseGame || entry;
             }
@@ -1102,7 +1207,10 @@ async function startServer() {
         } else if (status === 'ended' && (applyToAll || !matchedGame)) {
           for (const entry of db.games) {
             if (entry.status !== 'ended') {
+              entry.accumulatedSeconds = getGameElapsedSeconds(entry, now);
+              entry.liveSince = null;
               entry.status = 'ended';
+              entry.endedAt = new Date(now).toISOString();
               responseGame = responseGame || entry;
             }
           }
@@ -1115,8 +1223,23 @@ async function startServer() {
           if (status === 'live') {
             for (const entry of db.games) {
               if (entry.id !== targetGame.id && entry.status !== 'ended') {
+                entry.accumulatedSeconds = getGameElapsedSeconds(entry, now);
+                entry.liveSince = null;
                 entry.status = 'ended';
+                entry.endedAt = new Date(now).toISOString();
               }
+            }
+            if (targetGame.status !== 'live') {
+              targetGame.accumulatedSeconds = getGameElapsedSeconds(targetGame, now);
+              targetGame.liveSince = now;
+            } else if (typeof targetGame.liveSince !== 'number') {
+              targetGame.liveSince = now;
+            }
+          } else {
+            targetGame.accumulatedSeconds = getGameElapsedSeconds(targetGame, now);
+            targetGame.liveSince = null;
+            if (status === 'ended') {
+              targetGame.endedAt = new Date(now).toISOString();
             }
           }
           targetGame.status = status;
@@ -1132,25 +1255,11 @@ async function startServer() {
           responseGame = targetGame;
         }
 
+        syncExpiredGames(db, now);
+
         const isNowLive = db.games.some((entry) => entry.status === 'live');
-        const now = Date.now();
         if (wasLive && !isNowLive) {
-          for (const session of db.sessions) {
-            if (session.completed) continue;
-            if (typeof session.accumulatedElapsedSeconds !== 'number') {
-              session.accumulatedElapsedSeconds = Math.max(
-                0,
-                Math.floor((now - session.startedAt) / 1000)
-              );
-              session.runningSince = null;
-            } else if (typeof session.runningSince === 'number') {
-              session.accumulatedElapsedSeconds += Math.max(
-                0,
-                Math.floor((now - session.runningSince) / 1000)
-              );
-              session.runningSince = null;
-            }
-          }
+          freezeActiveSessions(db, now);
         } else if (!wasLive && isNowLive) {
           for (const session of db.sessions) {
             if (session.completed) continue;
@@ -1168,7 +1277,12 @@ async function startServer() {
         await persistDb(db);
         const publicState = buildPublicState(db, false);
         broadcastEvent('state', publicState);
-        res.json({ ...(responseGame || {}), ok: true, games: publicState.games });
+        res.json({
+          ...(responseGame || {}),
+          ok: true,
+          games: publicState.games,
+          serverNow: publicState.serverNow,
+        });
         return;
       }
 
@@ -1223,6 +1337,19 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  setInterval(() => {
+    if (!dbCache || !dbCache.games.some((g) => g.status === 'live')) return;
+    if (syncExpiredGames(dbCache)) {
+      void persistDb(dbCache)
+        .then(() => {
+          if (dbCache) {
+            broadcastEvent('state', buildPublicState(dbCache, false));
+          }
+        })
+        .catch(() => {});
+    }
+  }, 2000);
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Cyber Mystery Arena listening on http://0.0.0.0:${PORT}`);

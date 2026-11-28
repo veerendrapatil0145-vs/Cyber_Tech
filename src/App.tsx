@@ -127,6 +127,8 @@ interface GameLobby {
   caseId?: string;
   status?: string;
   durationMinutes?: number;
+  accumulatedSeconds?: number;
+  liveSince?: number | null;
   createdAt?: string;
 }
 
@@ -447,12 +449,30 @@ const mapGame = (row: Record<string, unknown>): GameLobby => {
       : parsedFromName
       ? clampGameDurationMinutes(Number(parsedFromName))
       : undefined;
+  const rawAccumulated =
+    row.accumulated_seconds !== undefined ? row.accumulated_seconds : row.accumulatedSeconds;
+  const accumulatedSeconds =
+    typeof rawAccumulated === 'number' && Number.isFinite(rawAccumulated)
+      ? Math.max(0, rawAccumulated)
+      : undefined;
+  const rawLiveSince = row.live_since !== undefined ? row.live_since : row.liveSince;
+  let liveSince: number | null | undefined;
+  if (rawLiveSince === null) {
+    liveSince = null;
+  } else if (typeof rawLiveSince === 'number' && Number.isFinite(rawLiveSince)) {
+    liveSince = rawLiveSince;
+  } else if (typeof rawLiveSince === 'string' && rawLiveSince) {
+    const parsedMs = Date.parse(rawLiveSince);
+    liveSince = Number.isFinite(parsedMs) ? parsedMs : undefined;
+  }
   return {
     ...(row as unknown as GameLobby),
     name,
     participantCount: (row.participant_count as number) ?? (row.participantCount as number),
     caseId: (row.case_id as string) ?? (row.caseId as string),
     durationMinutes,
+    accumulatedSeconds,
+    liveSince,
     createdAt: (row.created_at as string) ?? (row.createdAt as string),
   };
 };
@@ -854,6 +874,9 @@ export default function App() {
   );
   const [gameClock, setGameClock] = useState<GameClockState>(EMPTY_GAME_CLOCK);
   const [gameElapsed, setGameElapsed] = useState(0);
+  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
+  const serverClockOffsetMsRef = useRef(0);
+  const autoEndedGameIdRef = useRef('');
   const serverCaseModeRef = useRef(false);
   const caseFallbackRef = useRef(false);
   const syncedLocalTeamsRef = useRef<Set<string>>(new Set());
@@ -1125,8 +1148,12 @@ export default function App() {
             games?: Record<string, unknown>[];
             announcements?: Record<string, unknown>[];
             stats?: { registered_teams?: number };
+            serverNow?: number;
             isAdmin?: boolean;
           };
+          if (typeof payload.serverNow === 'number' && Number.isFinite(payload.serverNow)) {
+            serverClockOffsetMsRef.current = payload.serverNow - Date.now();
+          }
           const nextRankings = (payload.rankings || []).map(mapRanking);
           const nextGames = (payload.games || []).map(mapGame);
           const nextAnnouncements = (payload.announcements || []).map(mapAnnouncement);
@@ -1181,8 +1208,12 @@ export default function App() {
             games?: Record<string, unknown>[];
             announcements?: Record<string, unknown>[];
             registeredCount?: number | null;
+            serverNow?: number;
           }>('getSharedState', { teamId: teamInfo?.id || '' });
 
+          if (typeof sharedPayload.serverNow === 'number' && Number.isFinite(sharedPayload.serverNow)) {
+            serverClockOffsetMsRef.current = sharedPayload.serverNow - Date.now();
+          }
           edgeOutdatedRef.current = false;
           setEdgeOutdated(false);
           localAdminGameOverrideRef.current = false;
@@ -1335,7 +1366,11 @@ export default function App() {
             games?: Record<string, unknown>[];
             announcements?: Record<string, unknown>[];
             stats?: { registered_teams?: number };
+            serverNow?: number;
           };
+          if (typeof payload.serverNow === 'number' && Number.isFinite(payload.serverNow)) {
+            serverClockOffsetMsRef.current = payload.serverNow - Date.now();
+          }
           if (Array.isArray(payload.rankings)) {
             setLeaderboard(payload.rankings.map(mapRanking));
           }
@@ -1745,11 +1780,62 @@ export default function App() {
     return undefined;
   }, [teamInfo]);
 
-  const activeLiveGame = games.find((game) => game.status === 'live') || null;
-  const hasLiveEvent = Boolean(activeLiveGame);
+  const rawLiveGame = games.find((game) => game.status === 'live') || null;
   const latestGame = games[0] || null;
-  const isGamePaused = !hasLiveEvent && latestGame?.status === 'paused';
-  const isGameEnded = !hasLiveEvent && !isGamePaused && latestGame?.status === 'ended';
+  const activeOrLatestGame = useMemo(
+    () =>
+      games.find((game) => game.status === 'live') ||
+      games.find((game) => game.status === 'paused') ||
+      games[0] ||
+      null,
+    [games]
+  );
+  const configuredGameMinutes =
+    parseDurationMinutesFromGame(activeOrLatestGame) ?? DEFAULT_GAME_DURATION_MINUTES;
+  const totalGameDurationSeconds = configuredGameMinutes * 60;
+
+  const serverTimingGame =
+    activeOrLatestGame &&
+    (typeof activeOrLatestGame.accumulatedSeconds === 'number' ||
+      activeOrLatestGame.liveSince !== undefined)
+      ? activeOrLatestGame
+      : null;
+
+  const serverComputedElapsed = serverTimingGame
+    ? Math.max(0, serverTimingGame.accumulatedSeconds || 0) +
+      (serverTimingGame.status === 'live' && typeof serverTimingGame.liveSince === 'number'
+        ? Math.max(
+            0,
+            Math.floor(
+              (clockNowMs + serverClockOffsetMsRef.current - serverTimingGame.liveSince) / 1000
+            )
+          )
+        : 0)
+    : null;
+
+  const effectiveGameElapsed =
+    serverComputedElapsed !== null
+      ? serverComputedElapsed
+      : gameClock.started
+      ? gameElapsed
+      : 0;
+
+  const gameSecondsRemaining =
+    serverComputedElapsed !== null || gameClock.started
+      ? Math.max(0, totalGameDurationSeconds - effectiveGameElapsed)
+      : totalGameDurationSeconds;
+  const gameTimer = formatClock(gameSecondsRemaining);
+
+  const isLiveTimeExpired = Boolean(rawLiveGame) && gameSecondsRemaining <= 0;
+  const isClockEndedForLatest = Boolean(
+    rawLiveGame && gameClock.ended && gameClock.gameId === rawLiveGame.id
+  );
+  const isTimeExpired = isLiveTimeExpired || isClockEndedForLatest;
+  const activeLiveGame = isTimeExpired ? null : rawLiveGame;
+  const hasLiveEvent = Boolean(activeLiveGame);
+  const isGamePaused = !hasLiveEvent && !isTimeExpired && latestGame?.status === 'paused';
+  const isGameEnded =
+    !hasLiveEvent && !isGamePaused && (latestGame?.status === 'ended' || isTimeExpired);
 
   const clearIncompleteLocalTimers = useCallback((teamId?: string | null) => {
     if (teamId) {
@@ -1780,6 +1866,19 @@ export default function App() {
 
     if (isGameEnded) {
       if (!gameClock.started) {
+        if (rawLiveGame && isTimeExpired) {
+          const endedClock: GameClockState = {
+            started: true,
+            accumulatedSeconds: totalGameDurationSeconds,
+            runningSince: null,
+            gameId: rawLiveGame.id,
+            ended: true,
+          };
+          localStorage.setItem(`arena-game-clock-${teamInfo.id}`, JSON.stringify(endedClock));
+          setGameClock(endedClock);
+          setGameElapsed(totalGameDurationSeconds);
+          return undefined;
+        }
         setGameElapsed(0);
         return undefined;
       }
@@ -1788,7 +1887,7 @@ export default function App() {
           started: true,
           accumulatedSeconds: computeClockElapsed(gameClock),
           runningSince: null,
-          gameId: gameClock.gameId ?? null,
+          gameId: gameClock.gameId ?? rawLiveGame?.id ?? null,
           ended: true,
         };
         localStorage.setItem(`arena-game-clock-${teamInfo.id}`, JSON.stringify(frozen));
@@ -1809,13 +1908,7 @@ export default function App() {
     }
 
     if (!gameClock.started) {
-      if (
-        hasLiveEvent &&
-        activeLiveGame &&
-        page === 'Investigation' &&
-        activeCase &&
-        !result
-      ) {
+      if (hasLiveEvent && activeLiveGame) {
         const freshClock: GameClockState = {
           started: true,
           accumulatedSeconds: 0,
@@ -1827,6 +1920,7 @@ export default function App() {
         setGameClock(freshClock);
         setGameElapsed(0);
         setElapsed(0);
+        setClockNowMs(Date.now());
         return undefined;
       }
       setGameElapsed(0);
@@ -1862,24 +1956,87 @@ export default function App() {
       localStorage.setItem(`arena-game-clock-${teamInfo.id}`, JSON.stringify(resumed));
       setGameClock(resumed);
       setGameElapsed(computeClockElapsed(resumed));
+      setClockNowMs(Date.now());
       return undefined;
     }
 
-    setGameElapsed(computeClockElapsed(gameClock));
+    const now = Date.now();
+    setClockNowMs(now);
+    setGameElapsed(computeClockElapsed(gameClock, now));
     const ticker = window.setInterval(() => {
-      setGameElapsed(computeClockElapsed(gameClock));
+      const tickNow = Date.now();
+      setClockNowMs(tickNow);
+      setGameElapsed(computeClockElapsed(gameClock, tickNow));
     }, 1000);
     return () => window.clearInterval(ticker);
   }, [
     gameClock,
     hasLiveEvent,
     isGameEnded,
+    isTimeExpired,
+    rawLiveGame,
     activeLiveGame,
     teamInfo,
-    page,
-    activeCase,
-    result,
+    totalGameDurationSeconds,
     clearIncompleteLocalTimers,
+  ]);
+
+  useEffect(() => {
+    if (!isTimeExpired || !rawLiveGame) return;
+    if (autoEndedGameIdRef.current === rawLiveGame.id) return;
+    autoEndedGameIdRef.current = rawLiveGame.id;
+
+    playSignal(mutedRef.current, 360);
+    setNotice(
+      `Time is up! The ${configuredGameMinutes}-minute game has automatically ended and all cases are now closed.`
+    );
+
+    const endedGamesLocal = games.map((game) =>
+      game.id === rawLiveGame.id || game.status === 'live'
+        ? { ...game, status: 'ended' as const }
+        : game
+    );
+    localAdminGameOverrideRef.current = true;
+    setGames(endedGamesLocal);
+    writeCachedSharedArenaState({
+      ...readCachedSharedArenaState(),
+      games: endedGamesLocal,
+    });
+
+    if (admin) {
+      const usingSupabaseRemote = Boolean(supabase) && !useLocalBackend && !localBackendRef.current;
+      const canTargetId = !usingSupabaseRemote || UUID_PATTERN.test(rawLiveGame.id);
+      void invokeRef
+        .current<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
+          gameId: canTargetId ? rawLiveGame.id : '*',
+          status: 'ended',
+          applyToAll: true,
+        })
+        .then((response) => {
+          const syncedGames = Array.isArray(response?.games)
+            ? response.games.map(mapGame)
+            : endedGamesLocal;
+          setGames(syncedGames);
+          writeCachedSharedArenaState({
+            ...readCachedSharedArenaState(),
+            games: syncedGames,
+          });
+          broadcastArenaSync({ games: syncedGames });
+        })
+        .catch(() => {
+          broadcastArenaSync({ games: endedGamesLocal });
+        });
+    } else {
+      void refreshArenaDataRef.current(false);
+    }
+  }, [
+    isTimeExpired,
+    rawLiveGame,
+    configuredGameMinutes,
+    games,
+    admin,
+    useLocalBackend,
+    broadcastArenaSync,
   ]);
 
   useEffect(() => {
@@ -2110,23 +2267,6 @@ export default function App() {
     const pinnedCaseId = activeCase?.id || savedProgress?.caseId || null;
     return orderCasesForTeam(cases, teamInfo, pinnedCaseId, completed);
   }, [teamInfo, activeCase?.id, completed]);
-
-  const activeOrLatestGame = useMemo(
-    () =>
-      games.find((game) => game.status === 'live') ||
-      games.find((game) => game.status === 'paused') ||
-      games[0] ||
-      null,
-    [games]
-  );
-  const configuredGameMinutes =
-    parseDurationMinutesFromGame(activeOrLatestGame) ?? DEFAULT_GAME_DURATION_MINUTES;
-  const totalGameDurationSeconds = configuredGameMinutes * 60;
-
-  const gameSecondsRemaining = gameClock.started
-    ? Math.max(0, totalGameDurationSeconds - gameElapsed)
-    : totalGameDurationSeconds;
-  const gameTimer = formatClock(gameSecondsRemaining);
 
 
 
@@ -2621,6 +2761,10 @@ export default function App() {
 
   const requestHint = async () => {
     if (!activeCase || hintCount >= activeCase.hints.length || hintBusy) return;
+    if (!hasLiveEvent || isGameEnded || gameSecondsRemaining <= 0) {
+      setNotice('The game has ended. Hints are now closed.');
+      return;
+    }
     if (caseFallbackRef.current || (!serverCaseModeRef.current && supabase && !useLocalBackend)) {
       applyLocalHint(activeCase);
       return;
@@ -2665,6 +2809,14 @@ export default function App() {
     if (submittingLockRef.current) return;
     if (!teamInfo || !activeCase) {
       setNotice('Register a team before submitting a verdict.');
+      return;
+    }
+    if (!hasLiveEvent || isGameEnded || gameSecondsRemaining <= 0) {
+      setNotice(
+        isGamePaused
+          ? 'Game is currently paused by the administrator.'
+          : 'Time is up! The game has ended and all cases are now closed.'
+      );
       return;
     }
     const targetCase = activeCase;
@@ -3656,7 +3808,9 @@ function HomeView({
   onRefreshStatus: () => void;
   onOpenAnnouncementPopup: (item?: AnnouncementItem) => void;
 }) {
-  const liveGamesCount = games.filter((game) => game.status === 'live').length;
+  const liveGamesCount = hasLiveEvent
+    ? Math.max(1, games.filter((game) => game.status === 'live').length)
+    : 0;
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
 
   useEffect(() => {
@@ -4601,6 +4755,12 @@ function InvestigationView({
   } | null>(null);
 
   useEffect(() => {
+    if (!hasLiveEvent) {
+      setZoomedImage(null);
+    }
+  }, [hasLiveEvent]);
+
+  useEffect(() => {
     if (!zoomedImage) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -4729,7 +4889,7 @@ function InvestigationView({
               </h2>
               <p>
                 {isGameEnded
-                  ? 'The administrator has ended this Cyber Mystery Arena session. Submissions are now closed.'
+                  ? 'The game time is up or the administrator has ended this Cyber Mystery Arena session. All cases are now closed and submissions are locked.'
                   : 'Case files are hidden and the game timer is frozen while the game is paused. Your collected clues and draft report are saved and will resume once the admin restarts the live session.'}
               </p>
               <div className="arena-gate-actions">
@@ -5496,11 +5656,12 @@ function AdminView({
   const applyGameDurationAndGoLive = async (minutes: number, announcementLabel: string) => {
     const mins = clampGameDurationMinutes(minutes);
     const gameTitle = `Cyber Mystery Arena (${mins}m)`;
-    const existingNonEnded =
-      games.find((game) => game.status === 'live') ||
-      games.find((game) => game.status === 'paused') ||
-      games.find((game) => game.status !== 'ended') ||
-      null;
+    const existingNonEnded = !isGameEnded
+      ? games.find((game) => game.status === 'live') ||
+        games.find((game) => game.status === 'paused') ||
+        games.find((game) => game.status !== 'ended') ||
+        null
+      : null;
 
     const canUpdateExisting =
       existingNonEnded &&
@@ -5509,12 +5670,15 @@ function AdminView({
     let updatedExisting = false;
     if (canUpdateExisting && existingNonEnded) {
       try {
-        const response = await invoke<{ games?: Record<string, unknown>[] }>('adminSetGameStatus', {
-          gameId: existingNonEnded.id,
-          status: 'live',
-          durationMinutes: mins,
-          name: gameTitle,
-        });
+        const response = await invoke<{ games?: Record<string, unknown>[]; serverNow?: number }>(
+          'adminSetGameStatus',
+          {
+            gameId: existingNonEnded.id,
+            status: 'live',
+            durationMinutes: mins,
+            name: gameTitle,
+          }
+        );
         if (Array.isArray(response?.games)) {
           const mapped = response.games.map(mapGame);
           const matchedLive = mapped.find((g) => g.status === 'live');
@@ -5529,7 +5693,13 @@ function AdminView({
             onGamesUpdated(
               games.map((game) =>
                 game.id === existingNonEnded.id
-                  ? { ...game, status: 'live', name: gameTitle, durationMinutes: mins }
+                  ? {
+                      ...game,
+                      status: 'live',
+                      name: gameTitle,
+                      durationMinutes: mins,
+                      liveSince: game.liveSince ?? Date.now(),
+                    }
                   : game.status !== 'ended'
                   ? { ...game, status: 'ended' }
                   : game
@@ -5551,6 +5721,7 @@ function AdminView({
     }
 
     if (!updatedExisting) {
+      const nowMs = Date.now();
       const created = await invoke<Record<string, unknown>>('adminCreateGame', {
         name: gameTitle,
         caseId: cases[0].id,
@@ -5561,6 +5732,8 @@ function AdminView({
         ...created,
         status: 'live',
         durationMinutes: mins,
+        accumulatedSeconds: 0,
+        liveSince: typeof created?.liveSince === 'number' ? created.liveSince : nowMs,
         name: gameTitle,
       });
       if (created?.status !== 'live') {
