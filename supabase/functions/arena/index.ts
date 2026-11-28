@@ -886,46 +886,7 @@ Deno.serve(async (req) => {
     }
 
     if (action === 'leaveTeam') {
-      const teamId = String(payload.teamId || '');
-      if (teamId && !UUID_RE.test(teamId)) {
-        return json({ left: true });
-      }
-      const teamRows = teamId
-        ? await sql`
-            SELECT id, member_ids
-            FROM public.teams
-            WHERE id = ${teamId}::uuid AND ${user.id}::uuid = ANY(member_ids)
-            LIMIT 1
-          `
-        : await sql`
-            SELECT id, member_ids
-            FROM public.teams
-            WHERE ${user.id}::uuid = ANY(member_ids)
-            LIMIT 1
-          `;
-      const team = teamRows[0];
-      if (!team) {
-        return json({ left: true });
-      }
-
-      const members = Array.isArray(team.member_ids) ? (team.member_ids as string[]) : [];
-      const nextMembers = members.filter((id) => id !== user.id);
-
-      if (nextMembers.length === 0) {
-        await sql`DELETE FROM public.teams WHERE id = ${team.id}::uuid`;
-      } else {
-        await Promise.all([
-          sql`UPDATE public.teams SET member_ids = ${nextMembers}::uuid[] WHERE id = ${team.id}::uuid`,
-          sql`UPDATE public.rankings SET member_ids = ${nextMembers}::uuid[] WHERE team_id = ${team.id}::uuid`,
-        ]);
-      }
-
-      const countRows = await sql`SELECT COUNT(*)::int AS count FROM public.teams`;
-      await sql`
-        INSERT INTO public.stats (id, registered_teams)
-        VALUES (1, ${Number(countRows[0]?.count ?? 0)})
-        ON CONFLICT (id) DO UPDATE SET registered_teams = EXCLUDED.registered_teams
-      `;
+      // Preserve team record and rankings permanently so logged-out participants remain on the leaderboard.
       return json({ left: true });
     }
 

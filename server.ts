@@ -695,16 +695,7 @@ async function startServer() {
         res.json({ left: true });
         return;
       }
-      team.memberIds = team.memberIds.filter((id) => id !== playerId);
-      const ranking = db.rankings.find((entry) => entry.teamId === team.id);
-      if (ranking) {
-        ranking.memberIds = ranking.memberIds.filter((id) => id !== playerId);
-      }
-      if (team.memberIds.length === 0) {
-        db.teams = db.teams.filter((entry) => entry.id !== team.id);
-      }
-      await persistDb(db);
-      broadcastEvent('state', buildPublicState(db, false));
+      // Preserve team record and rankings permanently so logged-out participants remain on the leaderboard.
       res.json({ left: true });
       return;
     }
